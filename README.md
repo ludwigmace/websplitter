@@ -41,6 +41,24 @@ the outcomes of pages, Assets, and sitemaps. Original Asset bytes are kept under
 
 Unsupported or inaccessible seeds exit with a non-zero status and a reason on stderr.
 
+## Generate Page Summaries
+
+```powershell
+python -m websplitter summarize .\workspace\run-001
+```
+
+This creates `page-summaries.json` with one evidence-checked Page Summary for each
+Clean Page. The configured OpenCode model provider receives the Clean Page content and
+recorded Asset metadata for processing. Processing is **not guaranteed to be
+local-only**; review the provider's data-handling terms before summarizing sensitive
+content. The command displays this notice before processing, and the output records the
+provider and notice as provenance.
+
+Summaries cite source lines from their Clean Page or recorded Asset metadata. Unsupported
+claims are left unknown and likely generation or evidence problems are listed per page
+for inspection; summaries do not require individual approval. Linked Asset file contents
+are not interpreted.
+
 ## Development checks
 
 ```powershell

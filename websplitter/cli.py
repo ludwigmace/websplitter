@@ -3,6 +3,8 @@ import sys
 
 from .capture import MAX_ASSET_BYTES, CaptureError
 from .crawl import crawl_site
+from .model import OpenCodeModel
+from .summaries import PROCESSING_NOTICE, generate_page_summaries
 
 
 def build_parser():
@@ -33,6 +35,10 @@ def build_parser():
         default=MAX_ASSET_BYTES,
         help="maximum bytes per Asset",
     )
+    summarize = commands.add_parser(
+        "summarize", help="generate evidence-based Page Summaries for a Crawl Snapshot"
+    )
+    summarize.add_argument("snapshot", help="directory containing a Crawl Snapshot")
     return parser
 
 
@@ -54,5 +60,18 @@ def main(argv=None):
             print(f"Capture failed: {error}", file=sys.stderr)
             return 1
         print(f"Crawl Snapshot saved to {path}")
+        return 0
+    if args.command == "summarize":
+        print(PROCESSING_NOTICE)
+        try:
+            path = generate_page_summaries(
+                args.snapshot,
+                OpenCodeModel(),
+                provider="OpenCode configured model provider",
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"Page Summary generation failed: {error}", file=sys.stderr)
+            return 1
+        print(f"Page Summaries saved to {path}")
         return 0
     return 2
