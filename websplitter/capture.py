@@ -218,14 +218,22 @@ def _clean_markdown(root):
 
 
 def _validate_url(url, allow_private):
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as error:
+        raise CaptureError("URL is malformed") from error
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise CaptureError("seed must be an absolute HTTP or HTTPS URL")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise CaptureError("URL contains an invalid port") from error
     if parsed.username is not None or parsed.password is not None:
         raise CaptureError("URLs containing credentials are not supported")
     if not allow_private:
         try:
-            addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))}
+            port_number = port if port is not None else (443 if parsed.scheme == "https" else 80)
+            addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, port_number)}
         except OSError as error:
             raise CaptureError(f"could not resolve host {parsed.hostname}: {error}") from error
         if any(not ipaddress.ip_address(address).is_global for address in addresses):
@@ -234,21 +242,68 @@ def _validate_url(url, allow_private):
 
 
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, allow_private):
+    def __init__(self, allow_private, boundary_url=None):
         super().__init__()
         self.allow_private = allow_private
+        self.boundary_url = boundary_url
 
     def redirect_request(self, request, response, code, message, headers, new_url):
         _validate_url(new_url, self.allow_private)
+        if self.boundary_url and not _within_boundary(new_url, self.boundary_url):
+            raise CaptureError("redirect leaves the configured site boundary")
         return super().redirect_request(request, response, code, message, headers, new_url)
 
 
-def _fetch(url, allow_private, max_bytes=MAX_PAGE_BYTES, tolerate_http_errors=False):
+def _within_boundary(url, boundary_url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        boundary = urllib.parse.urlsplit(boundary_url)
+        parsed_port = parsed.port
+        boundary_port = boundary.port
+    except ValueError:
+        return False
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or boundary.username is not None
+        or boundary.password is not None
+    ):
+        return False
+    parsed_scheme = parsed.scheme.lower()
+    boundary_scheme = boundary.scheme.lower()
+    parsed_origin = (
+        parsed_scheme,
+        (parsed.hostname or "").lower(),
+        parsed_port if parsed_port is not None else (443 if parsed_scheme == "https" else 80),
+    )
+    boundary_origin = (
+        boundary_scheme,
+        (boundary.hostname or "").lower(),
+        boundary_port if boundary_port is not None else (443 if boundary_scheme == "https" else 80),
+    )
+    if parsed_origin != boundary_origin:
+        return False
+    boundary_path = boundary.path.rstrip("/") or "/"
+    return parsed.path == boundary_path or parsed.path.startswith(
+        boundary_path.rstrip("/") + "/"
+    )
+
+
+def _fetch(
+    url,
+    allow_private,
+    max_bytes=MAX_PAGE_BYTES,
+    tolerate_http_errors=False,
+    timeout=15,
+    boundary_url=None,
+):
     _validate_url(url, allow_private)
-    opener = urllib.request.build_opener(SafeRedirectHandler(allow_private))
+    if boundary_url and not _within_boundary(url, boundary_url):
+        raise CaptureError("URL is outside the configured site boundary")
+    opener = urllib.request.build_opener(SafeRedirectHandler(allow_private, boundary_url))
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,*/*;q=0.1"})
     try:
-        response = opener.open(request, timeout=15)
+        response = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as error:
         if tolerate_http_errors:
             body = error.read(max_bytes + 1)
@@ -267,11 +322,17 @@ def _fetch(url, allow_private, max_bytes=MAX_PAGE_BYTES, tolerate_http_errors=Fa
     return status, content_type, body
 
 
-def _check_robots(seed_url, allow_private):
+def _check_robots(seed_url, allow_private, check_seed=True, timeout=15):
     parsed = urllib.parse.urlsplit(seed_url)
     robots_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/robots.txt", "", ""))
     try:
-        status, _, body = _fetch(robots_url, allow_private, max_bytes=512 * 1024, tolerate_http_errors=True)
+        status, _, body = _fetch(
+            robots_url,
+            allow_private,
+            max_bytes=512 * 1024,
+            tolerate_http_errors=True,
+            timeout=timeout,
+        )
     except CaptureError as error:
         raise CaptureError(f"could not check robots.txt; refusing capture: {error}") from error
     rules = urllib.robotparser.RobotFileParser(robots_url)
@@ -283,7 +344,7 @@ def _check_robots(seed_url, allow_private):
     if not 200 <= status < 300:
         raise CaptureError(f"robots.txt returned HTTP {status}; refusing capture")
     rules.parse(body.decode("utf-8", errors="replace").splitlines())
-    if not rules.can_fetch("Websplitter", seed_url):
+    if check_seed and not rules.can_fetch("Websplitter", seed_url):
         raise CaptureError("seed is disallowed by robots.txt")
     return rules
 
@@ -302,7 +363,7 @@ def _metadata(parsed, parser):
     return result
 
 
-def _asset_candidates(root, seed_url, boundary_url):
+def _asset_candidates(root, seed_url, boundary_url, include_outside=False):
     boundary = urllib.parse.urlsplit(boundary_url)
     base_origin = (boundary.scheme.lower(), boundary.netloc.lower())
 
@@ -310,8 +371,12 @@ def _asset_candidates(root, seed_url, boundary_url):
         if not isinstance(node, Element):
             return
         if node.tag in {"img", "source"} and node.attrs.get("src"):
+            try:
+                url = urllib.parse.urljoin(seed_url, node.attrs["src"])
+            except ValueError:
+                url = ""
             yield {
-                "url": urllib.parse.urljoin(seed_url, node.attrs["src"]),
+                "url": url,
                 "relationship": "image" if node.tag == "img" else "media-source",
                 "alt": node.attrs.get("alt", "").strip() or None,
                 "caption": next(
@@ -323,7 +388,10 @@ def _asset_candidates(root, seed_url, boundary_url):
                 ),
             }
         if node.tag == "a" and node.attrs.get("href"):
-            url = urllib.parse.urljoin(seed_url, node.attrs["href"])
+            try:
+                url = urllib.parse.urljoin(seed_url, node.attrs["href"])
+            except ValueError:
+                url = ""
             path = urllib.parse.urlsplit(url).path
             if Path(path).suffix.lower() in DOCUMENT_EXTENSIONS:
                 yield {
@@ -338,7 +406,10 @@ def _asset_candidates(root, seed_url, boundary_url):
 
     for candidate in visit(root):
         parsed_url = urllib.parse.urlsplit(candidate["url"])
-        if (parsed_url.scheme.lower(), parsed_url.netloc.lower()) != base_origin:
+        if not include_outside and (
+            (parsed_url.scheme.lower(), parsed_url.netloc.lower()) != base_origin
+            or not _within_boundary(candidate["url"], boundary_url)
+        ):
             continue
         if parsed_url.username is not None or parsed_url.password is not None:
             continue
