@@ -2,9 +2,11 @@ import hashlib
 import json
 import posixpath
 import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
+import uuid
 import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import UTC, datetime
@@ -126,6 +128,38 @@ def _wait_for_robots_delay(delay, deadline):
     return True
 
 
+def _prepare_snapshot_output(output: Path) -> str:
+    """Keep the previous point-in-time run before reusing its working directory."""
+    snapshot_id = uuid.uuid4().hex
+    history = output / "history"
+    previous_manifest = output / "snapshot.json"
+    if previous_manifest.is_file():
+        try:
+            previous_id = json.loads(previous_manifest.read_text(encoding="utf-8")).get(
+                "snapshot_id"
+            )
+        except (json.JSONDecodeError, OSError, AttributeError):
+            previous_id = None
+        if not isinstance(previous_id, str) or not previous_id:
+            previous_id = uuid.uuid4().hex
+        history.mkdir(parents=True, exist_ok=True)
+        archive = history / previous_id
+        suffix = 2
+        while archive.exists():
+            archive = history / f"{previous_id}-{suffix}"
+            suffix += 1
+        shutil.copytree(output, archive, ignore=shutil.ignore_patterns("history"))
+        for child in output.iterdir():
+            if child.name == "history":
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    output.mkdir(parents=True, exist_ok=True)
+    return snapshot_id
+
+
 def _sitemap_urls(robots, boundary_url, allow_private, deadline, report, delay):
     urls = []
     pending = deque((sitemap_url, 0) for sitemap_url in robots.site_maps() or [])
@@ -215,6 +249,7 @@ def crawl_site(
     )
     delay = _robots_delay(robots)
     output = Path(output)
+    snapshot_id = _prepare_snapshot_output(output)
     pages_root = output / "pages"
     pages_root.mkdir(parents=True, exist_ok=True)
     report: dict[str, list[dict[str, Any]]] = {"pages": [], "assets": [], "sitemaps": []}
@@ -509,6 +544,7 @@ def crawl_site(
         )
         raise CaptureError(f"seed could not be captured: {seed_failure}")
     snapshot = {
+        "snapshot_id": snapshot_id,
         "source_url": seed_url,
         "fetched_at": next(
             (

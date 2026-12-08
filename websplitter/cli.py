@@ -151,6 +151,10 @@ def main(argv=None):
             return 1
         artifact = Path(args.snapshot) / "site-proposals.json"
         print(f"Site Proposal review: {artifact}")
+        if data.get("artifact_status") == "stale":
+            print("Site Proposals: stale (upstream artifacts changed; regenerate before approval)")
+        else:
+            print("Site Proposals: current")
         print("Edit this human-readable JSON artifact directly; approve selected IDs when ready.")
         for proposal in data["proposals"]:
             approval = proposal.get("approval")
@@ -159,6 +163,8 @@ def main(argv=None):
                 if isinstance(approval, dict)
                 else "unapproved"
             )
+            if data.get("artifact_status") == "stale":
+                status = "stale"
             print(
                 f"{proposal.get('id', '(missing id)')} — "
                 f"{proposal.get('name', '(unnamed)')} [{status}]"
@@ -291,6 +297,8 @@ def main(argv=None):
             else "unapproved"
         )
         approval_label = f"Content Skill approval: {status}"
+        if data.get("skill_status") == "stale":
+            approval_label += " (Content Skill is stale; regenerate and rerun Skill Tests)"
         if not data.get("execution_current", False):
             approval_label += " (Skill Tests are stale; rerun before approval)"
         print(approval_label)

@@ -53,6 +53,10 @@ The output directory contains `snapshot.json` with crawl limits and page count;
 the outcomes of pages, Assets, and sitemaps. Original Asset bytes are kept under
 `assets/`. Raw page HTML and visual styles are not written to the workspace.
 
+Each Crawl Snapshot has a unique `snapshot_id`. Reusing an output directory keeps the
+previous point-in-time files under `history/<snapshot_id>/` and places the new snapshot
+at the requested output path, so existing commands continue to use the latest run.
+
 Unsupported or inaccessible seeds exit with a non-zero status and a reason on stderr.
 
 ## Generate Page Summaries
@@ -71,7 +75,8 @@ provider and notice as provenance.
 Summaries cite source lines from their Clean Page or recorded Asset metadata. Unsupported
 claims are left unknown and likely generation or evidence problems are listed per page
 for inspection; summaries do not require individual approval. Linked Asset file contents
-are not interpreted.
+are not interpreted. The artifact records its Crawl Snapshot ID and fingerprints of its
+source files.
 
 ## Generate Site Proposals
 
@@ -86,7 +91,10 @@ Summary fields and the corresponding source evidence. Overlapping page membershi
 explained; Clean Pages without a supported assignment are listed as unplaced. Invalid or
 unsupported model output is rejected and recorded for inspection. The configured model
 provider may process crawled content; the command displays the same processing notice as
-summary generation.
+summary generation. Site Proposals record their Crawl Snapshot and Page Summary
+provenance. `review` marks stale Site Proposals and their approvals as stale. If a Clean
+Page changes, regenerate its Page Summaries before regenerating Site Proposals; if only a
+Page Summary changes, regenerate Site Proposals directly.
 
 ## Review and Approve Site Proposals
 
@@ -123,7 +131,11 @@ The skill is written to `.opencode/skills/<proposal-id>/SKILL.md`. Its supportin
 evidence IDs; the source corpus is not copied into the skill instructions. Skill
 generation sends proposal and source evidence to the configured OpenCode model provider.
 The command displays the processing notice before generation; processing is not
-guaranteed to be local-only.
+guaranteed to be local-only. The Content Skill retains provenance to its Site Proposal.
+`skill-review` marks stale Skills and their test/approval state; a stale Skill cannot be
+approved. Editing an upstream artifact invalidates only downstream work that depends on
+it. Regenerated artifacts and previous approval decisions are retained under
+`history/revisions/` for comparison.
 
 ## Test and Approve a Content Skill
 

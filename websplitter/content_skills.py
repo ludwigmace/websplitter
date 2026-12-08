@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .proposals import require_approved_site_proposal
+from .provenance import archive_revision, provenance
 from .summaries import page_evidence_context
 
 _REQUIRED_SECTIONS = (
@@ -231,6 +232,7 @@ def generate_content_skill(
     body = _validate_body(model(_prompt(proposal, sources)))
 
     skill_dir = snapshot / ".opencode" / "skills" / _skill_name(proposal_id)
+    archive_revision(snapshot, skill_dir, f"skills/{_skill_name(proposal_id)}")
     skill_dir.mkdir(parents=True, exist_ok=True)
     reference_dir = skill_dir / "references"
     reference_dir.mkdir(exist_ok=True)
@@ -252,6 +254,15 @@ def generate_content_skill(
     )
     (reference_dir / "sources.md").write_text(
         _references_markdown(skill_dir, references),
+        encoding="utf-8",
+    )
+    (skill_dir / "provenance.json").write_text(
+        json.dumps(
+            provenance(snapshot, ["site-proposals.json"]),
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
         encoding="utf-8",
     )
     return skill_path

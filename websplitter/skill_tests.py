@@ -8,6 +8,7 @@ from typing import Any
 
 from .content_skills import _proposal_sources, _skill_name
 from .proposals import require_approved_site_proposal
+from .provenance import archive_revision, artifact_is_current
 
 _CATEGORIES = {"scope", "terminology", "source_grounding", "unknowns"}
 
@@ -131,6 +132,7 @@ def propose_skill_tests(
         raise ValueError("generate the Content Skill before proposing Skill Tests")
     cases = _validate_cases(_extract_cases(model(_suggestion_prompt(proposal, sources))), sources)
     artifact = skill_dir / "tests.json"
+    archive_revision(snapshot, artifact, f"skills/{_skill_name(proposal_id)}-tests")
     artifact.write_text(
         json.dumps(
             {
@@ -292,6 +294,7 @@ def run_skill_tests(
     data["cases"] = cases
     data["execution"] = execution
     data["approval"] = {"status": "unapproved"}
+    archive_revision(snapshot, artifact, f"skills/{_skill_name(proposal_id)}-tests")
     artifact.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return execution
 
@@ -309,6 +312,13 @@ def approve_content_skill(
     skill_dir = snapshot / ".opencode" / "skills" / _skill_name(proposal_id)
     artifact = skill_dir / "tests.json"
     skill_path = skill_dir / "SKILL.md"
+    provenance_path = skill_dir / "provenance.json"
+    if provenance_path.is_file():
+        skill_provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+        if not isinstance(skill_provenance, dict) or not artifact_is_current(
+            snapshot, {"provenance": skill_provenance}
+        ):
+            raise ValueError("Content Skill is stale; regenerate it before approval")
     if not artifact.is_file():
         raise ValueError("Content Skill has no Skill Test report; run its Skill Tests first")
     data = json.loads(artifact.read_text(encoding="utf-8"))
@@ -361,6 +371,7 @@ def approve_content_skill(
             "limitations": normalized_limitations,
         }
     data["approval"] = approval
+    archive_revision(snapshot, artifact, f"skills/{_skill_name(proposal_id)}-tests")
     artifact.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return artifact, approval
 
@@ -381,6 +392,17 @@ def read_content_skill_tests(snapshot_path: str | Path, proposal_id: str) -> dic
         raise ValueError("Skill Test artifact has an invalid structure")
     execution = data.get("execution")
     skill_path = artifact.parent / "SKILL.md"
+    provenance_path = artifact.parent / "provenance.json"
+    data["skill_status"] = "current"
+    if provenance_path.is_file():
+        try:
+            skill_provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+            if not isinstance(skill_provenance, dict) or not artifact_is_current(
+                Path(snapshot_path), {"provenance": skill_provenance}
+            ):
+                data["skill_status"] = "stale"
+        except (OSError, ValueError):
+            data["skill_status"] = "stale"
     try:
         proposal = require_approved_site_proposal(snapshot_path, proposal_id)
         sources, _ = _proposal_sources(Path(snapshot_path), proposal)

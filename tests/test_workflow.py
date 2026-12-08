@@ -162,6 +162,34 @@ class WorkflowAcceptanceTests(unittest.TestCase):
         self.assertEqual(result, expected, errors.getvalue())
         return output.getvalue(), errors.getvalue()
 
+    def test_recapturing_an_output_creates_a_new_snapshot_and_preserves_the_previous_one(self):
+        with TemporaryDirectory() as temp_dir:
+            snapshot = Path(temp_dir) / "run"
+            arguments = [
+                "capture",
+                f"{self.base_url}/scope/",
+                "--output",
+                str(snapshot),
+                "--boundary",
+                f"{self.base_url}/scope",
+                "--allow-private",
+                "--max-seconds",
+                "20",
+            ]
+            self.invoke(arguments)
+            first = json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))
+
+            self.invoke(arguments)
+            second = json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))
+
+            self.assertNotEqual(first["snapshot_id"], second["snapshot_id"])
+            preserved = snapshot / "history" / first["snapshot_id"] / "snapshot.json"
+            self.assertTrue(preserved.is_file())
+            self.assertEqual(
+                json.loads(preserved.read_text(encoding="utf-8"))["snapshot_id"],
+                first["snapshot_id"],
+            )
+
     def test_controlled_source_site_can_complete_reviewed_workflow(self):
         with TemporaryDirectory() as temp_dir:
             snapshot = Path(temp_dir) / "run"
@@ -330,6 +358,13 @@ class WorkflowAcceptanceTests(unittest.TestCase):
             summaries = json.loads((snapshot / "page-summaries.json").read_text(encoding="utf-8"))
             self.assertEqual(len(summaries["pages"]), len(captured_urls))
             self.assertEqual(
+                summaries["provenance"]["snapshot_id"],
+                json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))[
+                    "snapshot_id"
+                ],
+            )
+            self.assertIn("pages/scope.md", summaries["provenance"]["inputs"])
+            self.assertEqual(
                 summaries["processing"]["provider"],
                 "OpenCode configured model provider",
             )
@@ -346,6 +381,13 @@ class WorkflowAcceptanceTests(unittest.TestCase):
                 output, _ = self.invoke(["propose", str(snapshot)])
             self.assertIn("Crawled content may be sent", output)
             proposals = json.loads((snapshot / "site-proposals.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                proposals["provenance"]["snapshot_id"],
+                json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))[
+                    "snapshot_id"
+                ],
+            )
+            self.assertIn("page-summaries.json", proposals["provenance"]["inputs"])
             proposal = proposals["proposals"][0]
             self.assertEqual(proposal["approval"]["status"], "unapproved")
             self.assertEqual(len(proposal["pages"]), len(captured_urls))
@@ -375,6 +417,16 @@ class WorkflowAcceptanceTests(unittest.TestCase):
                 self.invoke(["skill", str(snapshot), "wetland-guidance"])
             skill_dir = snapshot / ".opencode" / "skills" / "wetland-guidance"
             skill_path = skill_dir / "SKILL.md"
+            skill_provenance = json.loads(
+                (skill_dir / "provenance.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                skill_provenance["snapshot_id"],
+                json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))[
+                    "snapshot_id"
+                ],
+            )
+            self.assertIn("site-proposals.json", skill_provenance["inputs"])
             references = (skill_dir / "references" / "sources.md").read_text(encoding="utf-8")
             self.assertTrue(skill_path.is_file())
             self.assertIn("http://127.0.0.1", references)
@@ -455,6 +507,93 @@ class WorkflowAcceptanceTests(unittest.TestCase):
             ):
                 self.assertIn(instruction, guide)
             self.assertIn("not guaranteed to be local-only", " ".join(guide.split()))
+
+            summaries["pages"][0]["summary"]["text"] += " Human edit."
+            (snapshot / "page-summaries.json").write_text(
+                json.dumps(summaries, indent=2), encoding="utf-8"
+            )
+            output, _ = self.invoke(["review", str(snapshot)])
+            self.assertIn("Site Proposals: stale", output)
+            output, _ = self.invoke(["skill-review", str(snapshot), "wetland-guidance"])
+            self.assertIn("Content Skill is stale", output)
+            self.invoke(["approve", str(snapshot), "wetland-guidance"], expected=1)
+            self.invoke(["skill", str(snapshot), "wetland-guidance"], expected=1)
+
+            with patch(
+                "websplitter.cli.OpenCodeModel",
+                side_effect=lambda *args, **kwargs: proposal_model,
+            ):
+                self.invoke(["propose", str(snapshot)])
+            old_proposals = list(
+                (snapshot / "history" / "revisions" / "site-proposals").glob(
+                    "*/site-proposals.json"
+                )
+            )
+            self.assertTrue(
+                any(
+                    json.loads(path.read_text(encoding="utf-8"))["proposals"][0]["approval"][
+                        "status"
+                    ]
+                    == "approved"
+                    for path in old_proposals
+                )
+            )
+            self.assertEqual(
+                json.loads((snapshot / "site-proposals.json").read_text(encoding="utf-8"))[
+                    "proposals"
+                ][0]["approval"]["status"],
+                "unapproved",
+            )
+
+            self.invoke(["approve", str(snapshot), "wetland-guidance"])
+            with patch("websplitter.cli.OpenCodeModel", return_value=lambda _prompt: SKILL_BODY):
+                self.invoke(["skill", str(snapshot), "wetland-guidance"])
+            old_skills = list(
+                (snapshot / "history" / "revisions" / "skills" / "wetland-guidance").glob(
+                    "*/wetland-guidance"
+                )
+            )
+            self.assertTrue(old_skills)
+            prior_tests = json.loads((old_skills[0] / "tests.json").read_text(encoding="utf-8"))
+            self.assertEqual(prior_tests["approval"]["status"], "approved")
+
+            current_proposals = json.loads(
+                (snapshot / "site-proposals.json").read_text(encoding="utf-8")
+            )
+            current_proposals["proposals"][0]["name"] += " revised"
+            (snapshot / "site-proposals.json").write_text(
+                json.dumps(current_proposals, indent=2), encoding="utf-8"
+            )
+            output, _ = self.invoke(["review", str(snapshot)])
+            self.assertIn("Site Proposals: current", output)
+            output, _ = self.invoke(["skill-review", str(snapshot), "wetland-guidance"])
+            self.assertIn("Content Skill is stale", output)
+            self.invoke(["skill-approve", str(snapshot), "wetland-guidance"], expected=1)
+
+            seed_page_path.write_text(clean_page + "\nDeveloper source edit.\n", encoding="utf-8")
+            output, _ = self.invoke(["review", str(snapshot)])
+            self.assertIn("Site Proposals: stale", output)
+            self.invoke(["propose", str(snapshot)], expected=1)
+            with patch(
+                "websplitter.cli.OpenCodeModel", side_effect=lambda *args, **kwargs: summary_model
+            ):
+                self.invoke(["summarize", str(snapshot)])
+            self.assertTrue(
+                list(
+                    (snapshot / "history" / "revisions" / "page-summaries").glob(
+                        "*/page-summaries.json"
+                    )
+                )
+            )
+            output, _ = self.invoke(["review", str(snapshot)])
+            self.assertIn("Site Proposals: stale", output)
+            with patch(
+                "websplitter.cli.OpenCodeModel",
+                side_effect=lambda *args, **kwargs: proposal_model,
+            ):
+                self.invoke(["propose", str(snapshot)])
+            output, _ = self.invoke(["review", str(snapshot)])
+            self.assertIn("Site Proposals: current", output)
 
 
 if __name__ == "__main__":
