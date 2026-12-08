@@ -3,6 +3,20 @@
 Websplitter creates an inspectable, bounded Crawl Snapshot from a publicly accessible
 seed page. It uses Python's standard library and does not render JavaScript.
 
+## Complete OpenCode workflow
+
+The project-local `website-content-reorganization` skill in
+`.opencode/skills/website-content-reorganization/SKILL.md` guides a complete run from
+seed URLs through Crawl Snapshots, Clean Pages, Page Summaries, Site Proposals, and
+approved Content Skills. Ask OpenCode to use that skill to follow the workflow. It
+pauses for Site Proposal approval before Content Skill generation and for Skill Test
+review before Content Skill approval. Extraction and summary quality remain inspectable
+without requiring approval. Crawled content may be processed by the model provider
+configured for OpenCode; processing is not guaranteed to be local-only.
+
+The workflow is optional. Every stage command below remains independently usable for
+targeted work or existing snapshots.
+
 ## Capture a Source Site
 
 ```powershell
