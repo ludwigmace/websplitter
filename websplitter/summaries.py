@@ -4,6 +4,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .provenance import archive_revision, provenance, source_files
+
 PROCESSING_NOTICE = (
     "Crawled content may be sent to the model provider configured for OpenCode. "
     "Processing is not guaranteed to be local-only."
@@ -254,10 +256,12 @@ def generate_page_summaries(
         )
 
     destination = snapshot / "page-summaries.json"
+    archive_revision(snapshot, destination, "page-summaries")
     destination.write_text(
         json.dumps(
             {
                 "schema_version": 1,
+                "provenance": provenance(snapshot, source_files(snapshot)),
                 "processing": {"provider": provider, "notice": PROCESSING_NOTICE},
                 "pages": pages,
             },

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .provenance import archive_revision, artifact_is_current, provenance, status
 from .summaries import PROCESSING_NOTICE, page_evidence_context
 
 _LENSES = {"topic", "audience", "task", "journey", "other"}
@@ -306,6 +307,12 @@ def generate_site_proposals(
     snapshot = Path(snapshot_path)
     if not (snapshot / "snapshot.json").is_file() or not (snapshot / "pages").is_dir():
         raise ValueError("path does not contain a Crawl Snapshot")
+    summary_path = snapshot / "page-summaries.json"
+    if not summary_path.is_file():
+        raise ValueError("Crawl Snapshot does not contain page-summaries.json")
+    summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+    if isinstance(summary_data, dict) and not artifact_is_current(snapshot, summary_data):
+        raise ValueError("Page Summaries are stale; regenerate them with summarize")
     summary_pages, source_evidence = _read_summaries(snapshot)
     issues: list[str] = []
     try:
@@ -402,10 +409,12 @@ def generate_site_proposals(
                 },
             }
     destination = snapshot / "site-proposals.json"
+    archive_revision(snapshot, destination, "site-proposals")
     destination.write_text(
         json.dumps(
             {
                 "schema_version": 1,
+                "provenance": provenance(snapshot, ["page-summaries.json"]),
                 "processing": {"provider": provider, "notice": PROCESSING_NOTICE},
                 "source_page_summaries": "page-summaries.json",
                 "proposals": [proposal for proposal in proposals if proposal["pages"]],
@@ -431,6 +440,7 @@ def read_site_proposals(snapshot_path: str | Path) -> dict[str, Any]:
         raise TypeError("site-proposals.json has an invalid structure")
     if any(not isinstance(proposal, dict) for proposal in data["proposals"]):
         raise TypeError("site-proposals.json contains an invalid Site Proposal")
+    data["artifact_status"] = status(Path(snapshot_path), data)
     return data
 
 
@@ -439,6 +449,9 @@ def approve_site_proposals(snapshot_path: str | Path, proposal_ids: list[str]) -
     if not proposal_ids:
         raise ValueError("select at least one Site Proposal to approve")
     data = read_site_proposals(snapshot_path)
+    if data["artifact_status"] == "stale":
+        raise ValueError("Site Proposals are stale; regenerate them before approval")
+    data.pop("artifact_status", None)
     proposals = data["proposals"]
     available_ids = {
         proposal.get("id") for proposal in proposals if isinstance(proposal.get("id"), str)
@@ -454,6 +467,7 @@ def approve_site_proposals(snapshot_path: str | Path, proposal_ids: list[str]) -
         }
 
     artifact = Path(snapshot_path) / "site-proposals.json"
+    archive_revision(Path(snapshot_path), artifact, "site-proposals")
     artifact.write_text(
         json.dumps(data, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -466,6 +480,8 @@ def require_approved_site_proposal(
 ) -> dict[str, Any]:
     """Return one approved proposal or refuse access before downstream generation."""
     data = read_site_proposals(snapshot_path)
+    if data["artifact_status"] == "stale":
+        raise ValueError("Site Proposal is stale; regenerate it before Content Skill generation")
     proposal = next(
         (item for item in data["proposals"] if item.get("id") == proposal_id),
         None,

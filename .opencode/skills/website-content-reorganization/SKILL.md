@@ -38,7 +38,9 @@ Keep the configured boundary at the narrowest suitable same-site scope. The craw
 respects `robots.txt`, records skipped and failed pages, and does not fetch authenticated
 content. Private or loopback hosts are blocked unless a developer explicitly enables
 `--allow-private` for a trusted local fixture. If publicly visible pages need JavaScript
-rendering, install the optional Playwright browser dependencies before capture.
+rendering, install the optional Playwright browser dependencies before capture. Capturing
+again to an existing run directory archives the prior Crawl Snapshot under `history/`;
+each run retains its own `snapshot_id`.
 
 ## 2. Inspect extraction without an approval gate
 
@@ -124,6 +126,9 @@ python -m websplitter skill-approve workspace/run-001 wetland-guidance \
 
 If a Skill, source, or test case changes after execution, rerun the tests before approval.
 Repeat generation, review, testing, and approval separately for each approved proposal.
+If an upstream artifact changes, use `review` and `skill-review` to identify stale
+downstream work. Regenerate Page Summaries after Clean Page changes, then regenerate
+Site Proposals and any affected Content Skills; stale approvals cannot be reused.
 
 ## Standalone stages
 
