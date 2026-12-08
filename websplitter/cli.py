@@ -4,6 +4,7 @@ import sys
 from .capture import MAX_ASSET_BYTES, CaptureError
 from .crawl import crawl_site
 from .model import OpenCodeModel
+from .proposals import generate_site_proposals
 from .summaries import PROCESSING_NOTICE, generate_page_summaries
 
 
@@ -39,6 +40,10 @@ def build_parser():
         "summarize", help="generate evidence-based Page Summaries for a Crawl Snapshot"
     )
     summarize.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    propose = commands.add_parser(
+        "propose", help="generate evidence-based Site Proposals from Page Summaries"
+    )
+    propose.add_argument("snapshot", help="directory containing a Crawl Snapshot")
     return parser
 
 
@@ -73,5 +78,18 @@ def main(argv=None):
             print(f"Page Summary generation failed: {error}", file=sys.stderr)
             return 1
         print(f"Page Summaries saved to {path}")
+        return 0
+    if args.command == "propose":
+        print(PROCESSING_NOTICE)
+        try:
+            path = generate_site_proposals(
+                args.snapshot,
+                OpenCodeModel(title="Generate evidence-based Site Proposals"),
+                provider="OpenCode configured model provider",
+            )
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            print(f"Site Proposal generation failed: {error}", file=sys.stderr)
+            return 1
+        print(f"Site Proposals saved to {path}")
         return 0
     return 2

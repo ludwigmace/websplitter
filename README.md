@@ -59,6 +59,21 @@ claims are left unknown and likely generation or evidence problems are listed pe
 for inspection; summaries do not require individual approval. Linked Asset file contents
 are not interpreted.
 
+## Generate Site Proposals
+
+```powershell
+python -m websplitter propose .\workspace\run-001
+```
+
+This uses `page-summaries.json` to create `site-proposals.json` with up to three alternative
+Site Proposals. Each proposal includes its organizing lens, purpose, audience, rationale,
+tradeoffs, page membership, and navigation outline. Proposal claims cite supported Page
+Summary fields and the corresponding source evidence. Overlapping page membership must be
+explained; Clean Pages without a supported assignment are listed as unplaced. Invalid or
+unsupported model output is rejected and recorded for inspection. The configured model
+provider may process crawled content; the command displays the same processing notice as
+summary generation.
+
 ## Development checks
 
 ```powershell
