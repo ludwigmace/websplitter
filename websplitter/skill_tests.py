@@ -1,0 +1,397 @@
+import hashlib
+import json
+import re
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .content_skills import _proposal_sources, _skill_name
+from .proposals import require_approved_site_proposal
+
+_CATEGORIES = {"scope", "terminology", "source_grounding", "unknowns"}
+
+
+def _fingerprint(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _extract_cases(response: str) -> list[dict[str, Any]]:
+    if not isinstance(response, str):
+        raise TypeError("model response must be text")
+    candidate = response.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        candidate = fenced.group(1)
+    result = json.loads(candidate)
+    if not isinstance(result, dict) or not isinstance(result.get("cases"), list):
+        raise TypeError("model returned an invalid Skill Test set")
+    return result["cases"]
+
+
+def _validate_cases(
+    raw_cases: list[dict[str, Any]], sources: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    evidence_by_page = {
+        source["clean_page"]: {
+            item["id"] for item in source["evidence"] if isinstance(item.get("id"), str)
+        }
+        for source in sources
+    }
+    cases = []
+    seen_ids: set[str] = set()
+    categories: set[str] = set()
+    for raw in raw_cases:
+        if not isinstance(raw, dict):
+            raise TypeError("model returned an invalid Skill Test case")
+        case_id = raw.get("id")
+        category = raw.get("category")
+        task = raw.get("task")
+        expected_points = raw.get("expected_points")
+        if (
+            not isinstance(case_id, str)
+            or not case_id.strip()
+            or case_id in seen_ids
+            or category not in _CATEGORIES
+            or not isinstance(task, str)
+            or not task.strip()
+            or not isinstance(expected_points, list)
+            or not expected_points
+        ):
+            raise ValueError("model returned an incomplete or duplicate Skill Test case")
+        points = []
+        for expected in expected_points:
+            if not isinstance(expected, dict):
+                raise TypeError("Skill Test expected points must be source-backed objects")
+            point = expected.get("point")
+            clean_page = expected.get("clean_page")
+            evidence_ids = expected.get("evidence_ids")
+            valid_evidence = evidence_by_page.get(clean_page, set())
+            if (
+                not isinstance(point, str)
+                or not point.strip()
+                or not isinstance(clean_page, str)
+                or not isinstance(evidence_ids, list)
+                or not evidence_ids
+                or any(not isinstance(item, str) or item not in valid_evidence for item in evidence_ids)
+            ):
+                raise ValueError("Skill Test expected point cites unavailable source evidence")
+            points.append(
+                {
+                    "point": point.strip(),
+                    "clean_page": clean_page,
+                    "evidence_ids": list(dict.fromkeys(evidence_ids)),
+                }
+            )
+        cases.append(
+            {
+                "id": case_id.strip(),
+                "category": category,
+                "task": task.strip(),
+                "expected_points": points,
+            }
+        )
+        seen_ids.add(case_id)
+        categories.add(category)
+    if categories != _CATEGORIES:
+        missing = ", ".join(sorted(_CATEGORIES - categories))
+        raise ValueError(f"Skill Test set must cover every behavior category; missing: {missing}")
+    return cases
+
+
+def _suggestion_prompt(proposal: dict[str, Any], sources: list[dict[str, Any]]) -> str:
+    return (
+        "Propose a representative Skill Test set for this Content Skill using only the "
+        "approved Site Proposal and source evidence. Include at least one test in each "
+        "category: scope, terminology, source_grounding, and unknowns. Tests should ask a "
+        "realistic question or task. Each expected point must be a specific source-backed "
+        "claim and cite a Clean Page and evidence IDs supplied below. For an unknowns test, "
+        "ask about information the sources do not establish and expect the Content Skill to "
+        "say it is unknown rather than guess. Return JSON only with shape "
+        '{"cases":[{"id":"stable-id","category":"scope|terminology|source_grounding|unknowns",'
+        '"task":"question or task","expected_points":[{"point":"expected behavior or fact",'
+        '"clean_page":"pages/page.md","evidence_ids":["page:..."]}]}]}. Do not invent evidence '
+        "IDs. These are editable suggestions for developer review, not authoritative tests.\n\n"
+        f"Approved Site Proposal:\n{json.dumps(proposal, ensure_ascii=False)}\n\n"
+        f"Source evidence:\n{json.dumps(sources, ensure_ascii=False)}"
+    )
+
+
+def propose_skill_tests(
+    snapshot_path: str | Path, proposal_id: str, model: Callable[[str], str]
+) -> Path:
+    """Create editable, source-grounded Skill Test suggestions for a generated Content Skill."""
+    snapshot = Path(snapshot_path)
+    proposal = require_approved_site_proposal(snapshot, proposal_id)
+    sources, _ = _proposal_sources(snapshot, proposal)
+    skill_dir = snapshot / ".opencode" / "skills" / _skill_name(proposal_id)
+    skill_path = skill_dir / "SKILL.md"
+    if not skill_path.is_file():
+        raise ValueError("generate the Content Skill before proposing Skill Tests")
+    cases = _validate_cases(_extract_cases(model(_suggestion_prompt(proposal, sources))), sources)
+    artifact = skill_dir / "tests.json"
+    artifact.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "proposal_id": proposal_id,
+                "cases": cases,
+                "execution": None,
+                "approval": {"status": "unapproved"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return artifact
+
+
+def _model_object(response: str, description: str) -> dict[str, Any]:
+    if not isinstance(response, str):
+        raise TypeError(f"model response for {description} must be text")
+    candidate = response.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        candidate = fenced.group(1)
+    result = json.loads(candidate)
+    if not isinstance(result, dict):
+        raise TypeError(f"model returned an invalid {description}")
+    return result
+
+
+def _answer_prompt(
+    skill: str, case: dict[str, Any], sources: list[dict[str, Any]]
+) -> str:
+    return (
+        "Act as an agent following this Content Skill. Answer the developer's task using only "
+        "the provided source evidence. Do not invent facts; explicitly identify unknowns. Keep "
+        "within the skill's scope and use its terminology. Return JSON only with shape "
+        '{"answer":"your answer","evidence_ids":["page:..."]}.\n\n'
+        f"Content Skill:\n{skill}\n\n"
+        f"Source evidence:\n{json.dumps(sources, ensure_ascii=False)}\n\n"
+        f"Developer task:\n{case['task']}"
+    )
+
+
+def _judge_prompt(
+    case: dict[str, Any],
+    answer: dict[str, Any],
+    sources: list[dict[str, Any]],
+) -> str:
+    return (
+        "Evaluate the tested Content Skill response against this Skill Test. Check whether it "
+        "follows scope and exclusions, uses the relevant terminology, grounds factual claims in "
+        "the supplied source evidence and cites it, and says when information is unknown instead "
+        "of guessing. The test category identifies the primary behavior to scrutinize. Do not "
+        "require exact prose; judge the expected points and source-backed behavior. Return JSON "
+        'only with shape {"passed":true,"findings":["specific reason if failed"]}.\n\n'
+        f"Skill Test:\n{json.dumps(case, ensure_ascii=False)}\n\n"
+        f"Candidate response:\n{json.dumps(answer, ensure_ascii=False)}\n\n"
+        f"Available source evidence:\n{json.dumps(sources, ensure_ascii=False)}"
+    )
+
+
+def run_skill_tests(
+    snapshot_path: str | Path, proposal_id: str, model: Callable[[str], str]
+) -> dict[str, Any]:
+    """Run the reviewed Skill Test artifact and save behavior-oriented results."""
+    snapshot = Path(snapshot_path)
+    proposal = require_approved_site_proposal(snapshot, proposal_id)
+    sources, _ = _proposal_sources(snapshot, proposal)
+    skill_dir = snapshot / ".opencode" / "skills" / _skill_name(proposal_id)
+    skill_path = skill_dir / "SKILL.md"
+    artifact = skill_dir / "tests.json"
+    if not skill_path.is_file() or not artifact.is_file():
+        raise ValueError("generate the Content Skill and its Skill Tests before running tests")
+    data = json.loads(artifact.read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or data.get("proposal_id") != proposal_id
+        or not isinstance(data.get("cases"), list)
+    ):
+        raise ValueError("Skill Test artifact has an invalid structure")
+    cases = _validate_cases(data["cases"], sources)
+    skill = skill_path.read_text(encoding="utf-8")
+    known_evidence = {
+        item["id"]
+        for source in sources
+        for item in source["evidence"]
+        if isinstance(item.get("id"), str)
+    }
+    results = []
+    for case in cases:
+        findings: list[str] = []
+        try:
+            answer = _model_object(model(_answer_prompt(skill, case, sources)), "skill response")
+        except (TypeError, ValueError, RuntimeError) as error:
+            answer = {}
+            findings.append(f"Content Skill response could not be evaluated: {error}")
+        response_text = answer.get("answer")
+        citations = answer.get("evidence_ids")
+        if (
+            not isinstance(response_text, str)
+            or not response_text.strip()
+            or not isinstance(citations, list)
+            or any(not isinstance(item, str) or item not in known_evidence for item in citations)
+        ):
+            findings.append("response is missing an answer or cites unavailable source evidence")
+        response_citations = citations if isinstance(citations, list) else []
+        expected_evidence = {
+            evidence_id
+            for expected in case["expected_points"]
+            for evidence_id in expected["evidence_ids"]
+        }
+        if case["category"] != "unknowns" and not expected_evidence.intersection(
+            item for item in response_citations if isinstance(item, str)
+        ):
+            findings.append("response does not cite evidence supporting the expected points")
+        if isinstance(response_text, str) and response_text.strip():
+            try:
+                judgment = _model_object(
+                    model(_judge_prompt(case, answer, sources)), "test judgment"
+                )
+            except (TypeError, ValueError, RuntimeError) as error:
+                findings.append(f"Skill Test evaluator failed: {error}")
+            else:
+                passed = judgment.get("passed")
+                judge_findings = judgment.get("findings")
+                if not isinstance(passed, bool) or not isinstance(judge_findings, list):
+                    findings.append("evaluator returned an invalid Skill Test judgment")
+                else:
+                    findings.extend(
+                        item for item in judge_findings if isinstance(item, str) and item.strip()
+                    )
+                    if not passed and not findings:
+                        findings.append("evaluator marked the response as failing")
+        status = "passed" if not findings else "failed"
+        results.append(
+            {
+                "id": case["id"],
+                "category": case["category"],
+                "task": case["task"],
+                "status": status,
+                "answer": response_text if isinstance(response_text, str) else "",
+                "evidence_ids": citations if isinstance(citations, list) else [],
+                "findings": findings,
+            }
+        )
+    passed_count = sum(result["status"] == "passed" for result in results)
+    execution = {
+        "status": "passed" if passed_count == len(results) else "failed",
+        "passed": passed_count,
+        "failed": len(results) - passed_count,
+        "cases": results,
+        "run_at": datetime.now(UTC).isoformat(),
+        "case_set_sha256": _fingerprint(cases),
+        "skill_sha256": hashlib.sha256(skill_path.read_bytes()).hexdigest(),
+        "sources_sha256": _fingerprint(sources),
+    }
+    data["cases"] = cases
+    data["execution"] = execution
+    data["approval"] = {"status": "unapproved"}
+    artifact.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return execution
+
+
+def approve_content_skill(
+    snapshot_path: str | Path,
+    proposal_id: str,
+    *,
+    accept_failures: bool = False,
+    limitations: str | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Approve a tested Content Skill, requiring an explicit record for accepted failures."""
+    snapshot = Path(snapshot_path)
+    proposal = require_approved_site_proposal(snapshot, proposal_id)
+    skill_dir = snapshot / ".opencode" / "skills" / _skill_name(proposal_id)
+    artifact = skill_dir / "tests.json"
+    skill_path = skill_dir / "SKILL.md"
+    if not artifact.is_file():
+        raise ValueError("Content Skill has no Skill Test report; run its Skill Tests first")
+    data = json.loads(artifact.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("proposal_id") != proposal_id:
+        raise ValueError("Skill Test artifact has an invalid structure")
+    execution = data.get("execution")
+    if (
+        not isinstance(execution, dict)
+        or execution.get("status") not in {"passed", "failed"}
+        or not isinstance(execution.get("cases"), list)
+        or not execution["cases"]
+    ):
+        raise ValueError("Content Skill must have a completed Skill Test report before approval")
+    if not skill_path.is_file():
+        raise ValueError("Content Skill is missing; generate it and rerun Skill Tests")
+    sources, _ = _proposal_sources(snapshot, proposal)
+    if (
+        execution.get("case_set_sha256") != _fingerprint(data.get("cases"))
+        or execution.get("skill_sha256")
+        != hashlib.sha256(skill_path.read_bytes()).hexdigest()
+        or execution.get("sources_sha256") != _fingerprint(sources)
+    ):
+        raise ValueError("Content Skill or Skill Tests changed after execution; rerun Skill Tests")
+    case_statuses = [
+        case.get("status") if isinstance(case, dict) else None for case in execution["cases"]
+    ]
+    failed_cases = sum(status == "failed" for status in case_statuses)
+    passed_cases = sum(status == "passed" for status in case_statuses)
+    if (
+        failed_cases != execution.get("failed")
+        or passed_cases != execution.get("passed")
+        or failed_cases + passed_cases != len(case_statuses)
+    ):
+        raise ValueError("Skill Test report has inconsistent case results")
+    normalized_limitations = limitations.strip() if isinstance(limitations, str) else ""
+    if failed_cases and (not accept_failures or not normalized_limitations):
+        raise ValueError(
+            "failing Content Skill is not approvable; explicitly accept failures and record "
+            "known limitations"
+        )
+    if bool(failed_cases) != (execution["status"] == "failed"):
+        raise ValueError("Skill Test report status does not match its case results")
+
+    approval: dict[str, Any] = {
+        "status": "approved_with_accepted_failures" if failed_cases else "approved"
+    }
+    if failed_cases:
+        approval["failure_acceptance"] = {
+            "accepted": True,
+            "limitations": normalized_limitations,
+        }
+    data["approval"] = approval
+    artifact.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return artifact, approval
+
+
+def read_content_skill_tests(snapshot_path: str | Path, proposal_id: str) -> dict[str, Any]:
+    """Read the Skill Test cases, report, and approval state for developer review."""
+    artifact = (
+        Path(snapshot_path)
+        / ".opencode"
+        / "skills"
+        / _skill_name(proposal_id)
+        / "tests.json"
+    )
+    if not artifact.is_file():
+        raise ValueError("Content Skill has no Skill Test artifact")
+    data = json.loads(artifact.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("proposal_id") != proposal_id:
+        raise ValueError("Skill Test artifact has an invalid structure")
+    execution = data.get("execution")
+    skill_path = artifact.parent / "SKILL.md"
+    try:
+        proposal = require_approved_site_proposal(snapshot_path, proposal_id)
+        sources, _ = _proposal_sources(Path(snapshot_path), proposal)
+        data["execution_current"] = (
+            isinstance(execution, dict)
+            and skill_path.is_file()
+            and execution.get("case_set_sha256") == _fingerprint(data.get("cases"))
+            and execution.get("skill_sha256")
+            == hashlib.sha256(skill_path.read_bytes()).hexdigest()
+            and execution.get("sources_sha256") == _fingerprint(sources)
+        )
+    except (OSError, TypeError, ValueError):
+        data["execution_current"] = False
+    return data

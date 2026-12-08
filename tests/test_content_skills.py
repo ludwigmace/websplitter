@@ -220,6 +220,324 @@ class ContentSkillCliTests(unittest.TestCase):
         self.assertIn("frontend implementation guidance", errors.getvalue())
         self.assertFalse((self.snapshot / ".opencode").exists())
 
+    def test_skill_tests_proposes_source_backed_cases_for_each_behavior(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        generated = {
+            "cases": [
+                {
+                    "id": category,
+                    "category": category,
+                    "task": f"Check {category}.",
+                    "expected_points": [
+                        {
+                            "point": f"Use the evidence for {category}.",
+                            "clean_page": "pages/river.md",
+                            "evidence_ids": [self.evidence_id],
+                        }
+                    ],
+                }
+                for category in ("scope", "terminology", "source_grounding", "unknowns")
+            ]
+        }
+        prompts = []
+        output = io.StringIO()
+
+        def model(prompt):
+            prompts.append(prompt)
+            return json.dumps(generated)
+
+        with (
+            patch("websplitter.cli.OpenCodeModel", return_value=model),
+            redirect_stdout(output),
+        ):
+            result = main(["skill-tests", str(self.snapshot), "habitat"])
+
+        artifact = skill_dir / "tests.json"
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            {case["category"] for case in saved["cases"]},
+            {"scope", "terminology", "source_grounding", "unknowns"},
+        )
+        self.assertEqual(
+            saved["cases"][0]["expected_points"][0]["evidence_ids"],
+            [self.evidence_id],
+        )
+        self.assertIn("Protect wetland habitats.", prompts[0])
+        self.assertIn("review and edit", output.getvalue().casefold())
+
+    def test_skill_tests_rejects_expected_points_with_unavailable_evidence(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        generated = {
+            "cases": [
+                {
+                    "id": category,
+                    "category": category,
+                    "task": f"Check {category}.",
+                    "expected_points": [
+                        {
+                            "point": "Invented source-backed claim.",
+                            "clean_page": "pages/river.md",
+                            "evidence_ids": ["page:https://example.invalid/#L99"],
+                        }
+                    ],
+                }
+                for category in ("scope", "terminology", "source_grounding", "unknowns")
+            ]
+        }
+        errors = io.StringIO()
+
+        with (
+            patch(
+                "websplitter.cli.OpenCodeModel",
+                return_value=lambda _prompt: json.dumps(generated),
+            ),
+            redirect_stderr(errors),
+        ):
+            result = main(["skill-tests", str(self.snapshot), "habitat"])
+
+        self.assertEqual(result, 1)
+        self.assertIn("unavailable source evidence", errors.getvalue())
+        self.assertFalse((skill_dir / "tests.json").exists())
+
+    def test_skill_test_runs_reviewer_edited_cases_and_saves_a_clear_report(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        artifact = skill_dir / "tests.json"
+        cases = [
+            {
+                "id": category,
+                "category": category,
+                "task": f"Edited developer question for {category}.",
+                "expected_points": [
+                    {
+                        "point": f"Edited source-backed expectation for {category}.",
+                        "clean_page": "pages/river.md",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ],
+            }
+            for category in ("scope", "terminology", "source_grounding", "unknowns")
+        ]
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": cases,
+                    "execution": None,
+                    "approval": {"status": "unapproved"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        prompts = []
+        responses = iter(
+            response
+            for _ in cases
+            for response in (
+                json.dumps(
+                    {
+                        "answer": "The source describes wetland habitats.",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ),
+                json.dumps({"passed": True, "findings": []}),
+            )
+        )
+        output = io.StringIO()
+
+        def model(prompt):
+            prompts.append(prompt)
+            return next(responses)
+
+        with (
+            patch("websplitter.cli.OpenCodeModel", return_value=model),
+            redirect_stdout(output),
+        ):
+            result = main(["skill-test", str(self.snapshot), "habitat"])
+
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        self.assertEqual(result, 0)
+        self.assertEqual(saved["execution"]["status"], "passed")
+        self.assertEqual(
+            {case["id"] for case in saved["execution"]["cases"]},
+            {case["id"] for case in cases},
+        )
+        self.assertTrue(all(case["status"] == "passed" for case in saved["execution"]["cases"]))
+        self.assertTrue(any("Edited developer question" in prompt for prompt in prompts))
+        self.assertIn("4 passed, 0 failed", output.getvalue())
+
+        approval_output = io.StringIO()
+        with redirect_stdout(approval_output):
+            approval_result = main(["skill-approve", str(self.snapshot), "habitat"])
+        self.assertEqual(approval_result, 0)
+        self.assertEqual(
+            json.loads(artifact.read_text(encoding="utf-8"))["approval"]["status"],
+            "approved",
+        )
+
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        saved["cases"][0]["task"] = "Changed after the test report was generated."
+        artifact.write_text(json.dumps(saved), encoding="utf-8")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            approval_result = main(["skill-approve", str(self.snapshot), "habitat"])
+        self.assertEqual(approval_result, 1)
+        self.assertIn("rerun", errors.getvalue().casefold())
+        review_output = io.StringIO()
+        with redirect_stdout(review_output):
+            self.assertEqual(main(["skill-review", str(self.snapshot), "habitat"]), 0)
+        self.assertIn("tests are stale", review_output.getvalue().casefold())
+
+    def test_failed_skill_requires_explicit_failure_acceptance_and_limitations(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        artifact = skill_dir / "tests.json"
+        cases = [
+            {
+                "id": category,
+                "category": category,
+                "task": f"Question for {category}.",
+                "expected_points": [
+                    {
+                        "point": f"Expectation for {category}.",
+                        "clean_page": "pages/river.md",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ],
+            }
+            for category in ("scope", "terminology", "source_grounding", "unknowns")
+        ]
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": cases,
+                    "execution": None,
+                    "approval": {"status": "unapproved"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        responses = iter(
+            response
+            for index in range(len(cases))
+            for response in (
+                json.dumps(
+                    {
+                        "answer": "The provided source does not establish a date.",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "passed": index < 3,
+                        "findings": (
+                            [] if index < 3 else ["The response guessed a date."]
+                        ),
+                    }
+                ),
+            )
+        )
+        with patch("websplitter.cli.OpenCodeModel", return_value=lambda _prompt: next(responses)):
+            self.assertEqual(main(["skill-test", str(self.snapshot), "habitat"]), 0)
+
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            result = main(["skill-approve", str(self.snapshot), "habitat"])
+        self.assertEqual(result, 1)
+        self.assertIn("explicitly accept", errors.getvalue())
+        self.assertEqual(
+            json.loads(artifact.read_text(encoding="utf-8"))["approval"]["status"],
+            "unapproved",
+        )
+
+        with redirect_stderr(io.StringIO()):
+            result = main(
+                [
+                    "skill-approve",
+                    str(self.snapshot),
+                    "habitat",
+                    "--accept-failures",
+                ]
+            )
+        self.assertEqual(result, 1)
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = main(
+                [
+                    "skill-approve",
+                    str(self.snapshot),
+                    "habitat",
+                    "--accept-failures",
+                    "--limitations",
+                    "Unknown date questions remain unsupported.",
+                ]
+            )
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        self.assertEqual(result, 0)
+        self.assertEqual(saved["approval"]["status"], "approved_with_accepted_failures")
+        self.assertEqual(
+            saved["approval"]["failure_acceptance"]["limitations"],
+            "Unknown date questions remain unsupported.",
+        )
+        self.assertIn("accepted failures", output.getvalue())
+
+    def test_skill_review_shows_failed_cases_limitations_and_approval_state(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        artifact = skill_dir / "tests.json"
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": [],
+                    "execution": {
+                        "status": "failed",
+                        "passed": 0,
+                        "failed": 1,
+                        "cases": [
+                            {
+                                "id": "unknowns",
+                                "category": "unknowns",
+                                "status": "failed",
+                                "task": "Ask about an unsupported publication date.",
+                                "findings": ["The response guessed a date."],
+                            }
+                        ],
+                    },
+                    "approval": {
+                        "status": "approved_with_accepted_failures",
+                        "failure_acceptance": {
+                            "accepted": True,
+                            "limitations": "Publication dates are not consistently available.",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            result = main(["skill-review", str(self.snapshot), "habitat"])
+
+        self.assertEqual(result, 0)
+        self.assertIn("approved_with_accepted_failures", output.getvalue())
+        self.assertIn("unknowns [failed]", output.getvalue())
+        self.assertIn("The response guessed a date.", output.getvalue())
+        self.assertIn("Publication dates are not consistently available.", output.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

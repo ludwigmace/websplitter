@@ -111,6 +111,52 @@ generation sends proposal and source evidence to the configured OpenCode model p
 The command displays the processing notice before generation; processing is not
 guaranteed to be local-only.
 
+## Test and Approve a Content Skill
+
+Propose representative tests from the approved proposal and its Clean Page evidence:
+
+```powershell
+python -m websplitter skill-tests .\workspace\run-001 habitat-restoration
+```
+
+This writes editable suggestions to
+`.opencode/skills/<proposal-id>/tests.json`. Each case has a question or task, expected
+behavior, category (scope, terminology, source grounding, or unknown handling), and
+source evidence IDs. Review the JSON and edit any tasks or expectations before running
+the cases. Test suggestions cite only evidence available in their referenced Clean
+Pages; unknown-information cases check that the Skill does not guess.
+
+Run the reviewed cases after editing:
+
+```powershell
+python -m websplitter skill-test .\workspace\run-001 habitat-restoration
+```
+
+Each case asks the configured model to answer while following the Content Skill, then
+evaluates the response against the expected points and source evidence. The artifact
+records answers, pass/fail results, evaluator findings, and citations. A run resets
+approval to unapproved. Inspect the cases, known limitations, and current approval
+state with:
+
+```powershell
+python -m websplitter skill-review .\workspace\run-001 habitat-restoration
+```
+
+Approve a Skill only after its tests have run:
+
+```powershell
+python -m websplitter skill-approve .\workspace\run-001 habitat-restoration
+```
+
+Failed cases block approval by default. To accept them, explicitly opt in and record
+the known limitations; the approval is then marked `approved_with_accepted_failures`:
+
+```powershell
+python -m websplitter skill-approve .\workspace\run-001 habitat-restoration `
+  --accept-failures `
+  --limitations "The available sources do not establish publication dates."
+```
+
 ## Development checks
 
 ```powershell
