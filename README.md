@@ -74,6 +74,28 @@ unsupported model output is rejected and recorded for inspection. The configured
 provider may process crawled content; the command displays the same processing notice as
 summary generation.
 
+## Review and Approve Site Proposals
+
+```powershell
+python -m websplitter review .\workspace\run-001
+```
+
+Review lists each Site Proposal, its approval state, purpose, audience, rationale, tradeoffs,
+page membership, and any generation issues. The `site-proposals.json` artifact is formatted
+human-readable JSON and can be edited directly before approval. Extraction and proposal
+quality issues remain inspectable; they do not require a separate approval gate.
+
+Approve exactly the selected proposal IDs. Any proposal not selected by this command is left
+unapproved:
+
+```powershell
+python -m websplitter approve .\workspace\run-001 habitat-restoration
+```
+
+Approval is recorded on each proposal in `site-proposals.json`. Content Skill generation
+must first require the selected proposal through the approval guard, which refuses
+unapproved proposals.
+
 ## Development checks
 
 ```powershell

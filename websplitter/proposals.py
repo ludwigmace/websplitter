@@ -284,6 +284,7 @@ def _validated_proposal(raw: Any, pages: dict[str, dict[str, set[str]]]) -> dict
     return {
         "id": proposal_id.strip(),
         "name": name.strip(),
+        "approval": {"status": "unapproved"},
         "organizing_lens": {
             "kind": lens["kind"],
             "description": description.strip(),
@@ -418,3 +419,62 @@ def generate_site_proposals(
         encoding="utf-8",
     )
     return destination
+
+
+def read_site_proposals(snapshot_path: str | Path) -> dict[str, Any]:
+    """Read the editable Site Proposal artifact from a Crawl Snapshot."""
+    artifact = Path(snapshot_path) / "site-proposals.json"
+    if not artifact.is_file():
+        raise ValueError("Crawl Snapshot does not contain site-proposals.json")
+    data = json.loads(artifact.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
+        raise TypeError("site-proposals.json has an invalid structure")
+    if any(not isinstance(proposal, dict) for proposal in data["proposals"]):
+        raise TypeError("site-proposals.json contains an invalid Site Proposal")
+    return data
+
+
+def approve_site_proposals(snapshot_path: str | Path, proposal_ids: list[str]) -> Path:
+    """Approve the selected Site Proposals and leave all others unapproved."""
+    if not proposal_ids:
+        raise ValueError("select at least one Site Proposal to approve")
+    data = read_site_proposals(snapshot_path)
+    proposals = data["proposals"]
+    available_ids = {
+        proposal.get("id") for proposal in proposals if isinstance(proposal.get("id"), str)
+    }
+    unknown_ids = set(proposal_ids) - available_ids
+    if unknown_ids:
+        raise ValueError(f"unknown Site Proposal id(s): {', '.join(sorted(unknown_ids))}")
+
+    selected_ids = set(proposal_ids)
+    for proposal in proposals:
+        proposal["approval"] = {
+            "status": "approved" if proposal.get("id") in selected_ids else "unapproved"
+        }
+
+    artifact = Path(snapshot_path) / "site-proposals.json"
+    artifact.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return artifact
+
+
+def require_approved_site_proposal(
+    snapshot_path: str | Path, proposal_id: str
+) -> dict[str, Any]:
+    """Return one approved proposal or refuse access before downstream generation."""
+    data = read_site_proposals(snapshot_path)
+    proposal = next(
+        (item for item in data["proposals"] if item.get("id") == proposal_id),
+        None,
+    )
+    if proposal is None:
+        raise ValueError(f"unknown Site Proposal id: {proposal_id}")
+    approval = proposal.get("approval")
+    if not isinstance(approval, dict) or approval.get("status") != "approved":
+        raise ValueError(
+            f"Site Proposal {proposal_id} is unapproved; approve it before Content Skill generation"
+        )
+    return proposal
