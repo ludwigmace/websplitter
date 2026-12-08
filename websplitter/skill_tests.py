@@ -1,12 +1,12 @@
 import hashlib
 import json
-import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .content_skills import _proposal_sources, _skill_name
+from .json_response import parse_json_object
 from .proposals import require_approved_site_proposal
 from .provenance import archive_revision, artifact_is_current
 
@@ -19,14 +19,8 @@ def _fingerprint(value: Any) -> str:
 
 
 def _extract_cases(response: str) -> list[dict[str, Any]]:
-    if not isinstance(response, str):
-        raise TypeError("model response must be text")
-    candidate = response.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        candidate = fenced.group(1)
-    result = json.loads(candidate)
-    if not isinstance(result, dict) or not isinstance(result.get("cases"), list):
+    result = parse_json_object(response)
+    if not isinstance(result.get("cases"), list):
         raise TypeError("model returned an invalid Skill Test set")
     return result["cases"]
 
@@ -154,14 +148,10 @@ def propose_skill_tests(
 def _model_object(response: str, description: str) -> dict[str, Any]:
     if not isinstance(response, str):
         raise TypeError(f"model response for {description} must be text")
-    candidate = response.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        candidate = fenced.group(1)
-    result = json.loads(candidate)
-    if not isinstance(result, dict):
-        raise TypeError(f"model returned an invalid {description}")
-    return result
+    try:
+        return parse_json_object(response)
+    except TypeError as error:
+        raise TypeError(f"model returned an invalid {description}") from error
 
 
 def _answer_prompt(

@@ -93,6 +93,27 @@ def _page_path(url):
     return Path("pages", *safe_segments)
 
 
+def _extraction_flags(markdown: str, source_bytes: bytes) -> list[str]:
+    flags = []
+    visible_markdown = re.sub(r"\]\([^)]+\)", "]", markdown)
+    word_count = len(re.findall(r"\b[\w'-]+\b", visible_markdown))
+    if len(source_bytes) > 1000 and word_count < 12:
+        flags.append(
+            f"Clean Page contains very little readable text ({word_count} words) "
+            "despite a substantial HTML response; inspect for omitted content."
+        )
+
+    links = re.findall(r"\[([^\]]+)\]\([^)]+\)", markdown)
+    if len(links) >= 12:
+        link_words = sum(len(re.findall(r"\b[\w'-]+\b", label)) for label in links)
+        if word_count and link_words / word_count >= 0.65:
+            flags.append(
+                f"Clean Page is dominated by links ({len(links)} links; "
+                "at least 65% of its words are link labels); inspect for interface clutter."
+            )
+    return flags
+
+
 def _parse_links(parser, current_url):
     content = _content_node(parser.root)
     for node in _walk(content):
@@ -109,6 +130,27 @@ def _parse_links(parser, current_url):
                 and Path(path).suffix.lower() not in DOCUMENT_EXTENSIONS
             ):
                 yield absolute
+
+
+def _needs_render(parser: DocumentParser, markdown: str) -> bool:
+    if not markdown.strip():
+        return True
+    words = len(re.findall(r"\b[\w'-]+\b", markdown))
+    if words > 80:
+        return False
+    text = " ".join(markdown.split()).casefold()
+    app_shell = any(
+        re.search(r"(?:^|[-_])(?:app|root|__next|content)(?:$|[-_])", value.casefold())
+        for node in _walk(parser.root)
+        for value in (node.attrs.get("id", ""), node.attrs.get("class", ""))
+    )
+    placeholder = re.search(
+        r"\b(?:please wait|initializing|enable javascript|javascript is required)\b",
+        text,
+    ) or re.search(r"\bloading(?:\s*(?:\.{2,}|…))", text)
+    if placeholder and (app_shell or re.search(r"\b(?:please wait|enable javascript)\b", text)):
+        return True
+    return app_shell and words <= 30
 
 
 def _robots_delay(robots):
@@ -235,11 +277,17 @@ def crawl_site(
     if max_asset_bytes < 1:
         raise CaptureError("max_asset_bytes must be at least 1")
 
+    seed_urls = [seed_url] if isinstance(seed_url, str) else list(seed_url)
+    if not seed_urls:
+        raise CaptureError("at least one seed URL is required")
+    seed_url = seed_urls[0]
     parsed = _validate_url(seed_url, allow_private)
+    for candidate in seed_urls[1:]:
+        _validate_url(candidate, allow_private)
     boundary_url = boundary or f"{parsed.scheme}://{parsed.netloc}/"
     _validate_url(boundary_url, allow_private)
-    if not _within_boundary(seed_url, boundary_url):
-        raise CaptureError("the page boundary must include the seed and use its origin")
+    if any(not _within_boundary(candidate, boundary_url) for candidate in seed_urls):
+        raise CaptureError("the page boundary must include every seed and use its origin")
     deadline = time.monotonic() + max_seconds
     robots = _check_robots(
         seed_url,
@@ -253,8 +301,13 @@ def crawl_site(
     pages_root = output / "pages"
     pages_root.mkdir(parents=True, exist_ok=True)
     report: dict[str, list[dict[str, Any]]] = {"pages": [], "assets": [], "sitemaps": []}
-    queue = deque([(seed_url, 0, "seed")])
-    queued = {_normalize_url(seed_url)}
+    queue: deque[tuple[str, int, str]] = deque()
+    queued = set()
+    for candidate in seed_urls:
+        key = _normalize_url(candidate)
+        if key not in queued:
+            queue.append((candidate, 0, "seed"))
+            queued.add(key)
     attempted_pages: set[str] = set()
     captured_keys: set[str] = set()
     canonical_keys: dict[str, str] = {}
@@ -329,7 +382,7 @@ def crawl_site(
             parser = DocumentParser()
             parser.feed(body.decode("utf-8", errors="replace"))
             markdown = _clean_markdown(parser.root)
-            if not markdown.strip():
+            if _needs_render(parser, markdown):
                 render_remaining = deadline - time.monotonic()
                 if render_remaining <= 0:
                     raise CaptureError("crawl time limit reached before JavaScript rendering")
@@ -393,6 +446,7 @@ def crawl_site(
             content_hash=provenance["content_hash"],
             response_status=status,
             fetched_at=fetched_at,
+            extraction_flags=_extraction_flags(markdown, body),
         )
         report["pages"].append(item)
 
@@ -514,23 +568,29 @@ def crawl_site(
                     }
                 )
 
-    if report["pages"]:
-        seed_record = next(
+    seed_records = {
+        candidate: next(
             (
                 entry
                 for entry in report["pages"]
-                if entry["url"] == seed_url and entry["status"] == "captured"
+                if entry["url"] == candidate and entry["status"] == "captured"
             ),
             None,
         )
-        if seed_record:
-            seed_page = output / seed_record["path"]
-            metadata = json.loads(
-                seed_page.with_name(f"{seed_page.stem}.metadata.json").read_text(encoding="utf-8")
-            )
-            (pages_root / "metadata.json").write_text(
-                json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-            )
+        for candidate in seed_urls
+    }
+    primary_seed_record = seed_records.get(seed_url)
+    seed_record = primary_seed_record
+    if seed_record is None:
+        seed_record = next((record for record in seed_records.values() if record), None)
+    if seed_record:
+        seed_page = output / seed_record["path"]
+        metadata = json.loads(
+            seed_page.with_name(f"{seed_page.stem}.metadata.json").read_text(encoding="utf-8")
+        )
+        (pages_root / "metadata.json").write_text(
+            json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
     (output / "assets.json").write_text(
         json.dumps(asset_records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -538,19 +598,23 @@ def crawl_site(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     if seed_record is None:
-        seed_failure = next(
-            (page["reason"] for page in report["pages"] if page.get("url") == seed_url),
-            "seed page was not captured",
-        )
-        raise CaptureError(f"seed could not be captured: {seed_failure}")
+        failures = [
+            next(
+                (page["reason"] for page in report["pages"] if page.get("url") == candidate),
+                "seed page was not captured",
+            )
+            for candidate in seed_urls
+        ]
+        raise CaptureError(f"no seed could be captured: {'; '.join(failures)}")
     snapshot = {
         "snapshot_id": snapshot_id,
         "source_url": seed_url,
+        "source_urls": seed_urls,
         "fetched_at": next(
             (
                 page["fetched_at"]
                 for page in report["pages"]
-                if page.get("url") == seed_url and page["status"] == "captured"
+                if page.get("url") in seed_urls and page["status"] == "captured"
             ),
             datetime.now(UTC).isoformat(),
         ),
@@ -559,9 +623,9 @@ def crawl_site(
         "depth_limit": max_depth,
         "time_limit_seconds": max_seconds,
     }
-    if seed_record:
-        snapshot["response_status"] = seed_record["response_status"]
-        snapshot["content_hash"] = seed_record["content_hash"]
+    if primary_seed_record:
+        snapshot["response_status"] = primary_seed_record["response_status"]
+        snapshot["content_hash"] = primary_seed_record["content_hash"]
     (output / "snapshot.json").write_text(
         json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )

@@ -16,8 +16,11 @@ MAX_PAGE_BYTES = 5 * 1024 * 1024
 MAX_ASSET_BYTES = 20 * 1024 * 1024
 USER_AGENT = "Websplitter/0.1 (+public content capture)"
 VOID_ELEMENTS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-REMOVE_ELEMENTS = {"script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form"}
-CHROME_WORDS = re.compile(r"(?:^|[-_ ])(?:nav|navigation|header|footer|menu|cookie|banner|breadcrumb)(?:$|[-_ ])", re.IGNORECASE)
+REMOVE_ELEMENTS = {"script", "style", "noscript", "svg", "header", "footer", "form"}
+CHROME_WORDS = re.compile(
+    r"(?:^|[-_ ])(?:nav|navigation|header|footer|menu|cookie|banner)(?:$|[-_ ])",
+    re.IGNORECASE,
+)
 DOCUMENT_EXTENSIONS = {".pdf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".txt", ".rtf", ".csv"}
 
 
@@ -99,11 +102,22 @@ def _text(node):
 def _is_chrome(node):
     if node.tag in REMOVE_ELEMENTS or node.attrs.get("hidden") is not None:
         return True
-    role = node.attrs.get("role", "").lower()
-    if role in {"navigation", "banner", "contentinfo", "complementary"}:
+    labels = " ".join(
+        node.attrs.get(attribute, "")
+        for attribute in ("id", "class", "aria-label", "role")
+    ).replace(".", " ")
+    breadcrumb = bool(re.search(r"\bbreadcrumb\b", labels, re.IGNORECASE))
+    if node.tag == "nav" and not breadcrumb:
         return True
-    labels = " ".join((node.attrs.get("id", ""), node.attrs.get("class", ""))).replace(".", " ")
-    return bool(CHROME_WORDS.search(labels))
+    role = node.attrs.get("role", "").lower()
+    if role in {"navigation", "banner", "contentinfo"} and not (
+        role == "navigation" and breadcrumb
+    ):
+        return True
+    chrome_labels = " ".join(
+        node.attrs.get(attribute, "") for attribute in ("id", "class", "aria-label")
+    ).replace(".", " ")
+    return bool(CHROME_WORDS.search(chrome_labels))
 
 
 def _inline(node):
@@ -209,6 +223,8 @@ def _content_node(root):
     article = next((node for node in _walk(root) if node.tag == "article"), None)
     main = next((node for node in _walk(root) if node.tag == "main"), None)
     body = next((node for node in _walk(root) if node.tag == "body"), root)
+    if main and article:
+        return main
     return article or main or body
 
 

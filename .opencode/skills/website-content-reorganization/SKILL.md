@@ -21,18 +21,22 @@ processing.
 ## 1. Choose seeds and a run directory
 
 Ask for the seed URL or URLs, the intended site boundary, and any crawl limits. The
-`capture` command takes one seed URL per Crawl Snapshot. For multiple seeds, create a
-separate run directory and Crawl Snapshot for each seed so each result retains its own
-source and provenance. Do not silently combine or broaden their boundaries.
+`capture` command accepts one or more seed URLs in a single Crawl Snapshot. Every seed
+must remain within the configured boundary; the crawler deduplicates normalized and
+canonical URLs while preserving meaningful query parameters. Use separate snapshots
+when the sources need distinct boundaries or provenance. Do not silently broaden a
+boundary.
 
-Create a new, developer-chosen run directory for each snapshot, then capture each seed:
+Create a new, developer-chosen run directory for the snapshot and pass all selected
+seeds:
 
 ```sh
-python -m websplitter capture https://example.com/guide \
+python -m websplitter capture https://example.com/guide https://example.com/about \
   --output workspace/run-001 \
   --boundary https://example.com/ \
   --max-pages 20 --max-depth 2 --max-seconds 60
 ```
+The independently invokable `source-site-capture` skill guides this stage on its own.
 
 Keep the configured boundary at the narrowest suitable same-site scope. The crawler
 respects `robots.txt`, records skipped and failed pages, and does not fetch authenticated
@@ -45,18 +49,20 @@ each run retains its own `snapshot_id`.
 ## 2. Inspect extraction without an approval gate
 
 Inspect `snapshot.json`, `crawl-report.json`, `assets.json`, the `pages/` Clean Pages,
-and any saved Assets. Check captured, skipped, and failed outcomes and correct seed,
-boundary, or limit choices if needed. Extraction quality and Page Summary quality are
-inspectable, but **do not require an approval decision**. A failed or restricted
-non-seed page is recorded; it does not by itself block later stages.
+and any saved Assets. Check captured, skipped, and failed outcomes and each page's
+`extraction_flags`, which explain likely sparse extraction or link-heavy clutter.
+Correct seed, boundary, or limit choices if needed. Extraction quality and Page Summary
+quality are inspectable, but **do not require an approval decision**. A failed or
+restricted non-seed page is recorded; it does not by itself block later stages.
 
 ## 3. Generate and inspect Page Summaries
 
-Run the summary stage for each Crawl Snapshot:
+Run the summary stage for this Crawl Snapshot:
 
 ```sh
 python -m websplitter summarize workspace/run-001
 ```
+The `page-summaries` skill provides the standalone Page Summary workflow.
 
 Inspect `page-summaries.json` for missing, uncertain, or unsupported observations and
 check each claim's Clean Page or Asset-metadata evidence. Do not add an approval gate
@@ -70,6 +76,8 @@ Generate candidate Site Proposals:
 python -m websplitter propose workspace/run-001
 python -m websplitter review workspace/run-001
 ```
+Use `site-proposals` to run generation alone, or `proposal-review` to inspect and
+approve proposals without orchestrating the full workflow.
 
 Review and, where needed, edit `site-proposals.json`. Check each proposal's purpose,
 audience, organizing lens, page membership, navigation, rationale, tradeoffs, and source
@@ -94,6 +102,8 @@ source-grounded Skill Tests:
 python -m websplitter skill workspace/run-001 wetland-guidance
 python -m websplitter skill-tests workspace/run-001 wetland-guidance
 ```
+Use `content-skill-generation` for just Skill generation and `skill-test-review` for
+the test, review, and approval stage.
 
 Review the generated `.opencode/skills/<proposal-id>/SKILL.md`, supporting
 `references/sources.md`, and `tests.json`. Confirm references lead to the relevant
@@ -137,3 +147,8 @@ The workflow is guidance, not a prerequisite or a combined command. `capture`,
 `skill-review`, and `skill-approve` remain independently usable for existing snapshots,
 targeted reruns, or developer-directed stage work. Preserve their approval checks even
 when a stage is run outside this workflow.
+
+Each stage also has an independently invokable OpenCode skill:
+`source-site-capture`, `page-summaries`, `site-proposals`, `proposal-review`,
+`content-skill-generation`, and `skill-test-review`. These guide the existing CLI
+commands and review gates; they do not duplicate stage implementation.

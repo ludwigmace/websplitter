@@ -20,7 +20,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="websplitter")
     commands = parser.add_subparsers(dest="command", required=True)
     capture = commands.add_parser("capture", help="create a bounded Crawl Snapshot")
-    capture.add_argument("seed_url")
+    capture.add_argument("seed_urls", nargs="+")
     capture.add_argument("--output", required=True, help="directory for the Crawl Snapshot")
     capture.add_argument(
         "--boundary",
@@ -103,7 +103,7 @@ def main(argv=None):
     if args.command == "capture":
         try:
             path = crawl_site(
-                args.seed_url,
+                args.seed_urls,
                 args.output,
                 boundary=args.boundary,
                 allow_private=args.allow_private,
