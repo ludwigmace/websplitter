@@ -96,6 +96,21 @@ Approval is recorded on each proposal in `site-proposals.json`. Content Skill ge
 must first require the selected proposal through the approval guard, which refuses
 unapproved proposals.
 
+## Generate a Content Skill
+
+Generate one project-local OpenCode Content Skill for an approved Site Proposal:
+
+```powershell
+python -m websplitter skill .\workspace\run-001 habitat-restoration
+```
+
+The skill is written to `.opencode/skills/<proposal-id>/SKILL.md`. Its supporting
+`references/sources.md` links to the proposal's original Clean Pages and lists their
+evidence IDs; the source corpus is not copied into the skill instructions. Skill
+generation sends proposal and source evidence to the configured OpenCode model provider.
+The command displays the processing notice before generation; processing is not
+guaranteed to be local-only.
+
 ## Development checks
 
 ```powershell

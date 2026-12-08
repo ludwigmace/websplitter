@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 from .capture import MAX_ASSET_BYTES, CaptureError
+from .content_skills import generate_content_skill
 from .crawl import crawl_site
 from .model import OpenCodeModel
 from .proposals import approve_site_proposals, generate_site_proposals, read_site_proposals
@@ -54,6 +55,11 @@ def build_parser():
     )
     approve.add_argument("snapshot", help="directory containing a Crawl Snapshot")
     approve.add_argument("proposal_ids", nargs="+", help="IDs of Site Proposals to approve")
+    skill = commands.add_parser(
+        "skill", help="generate a Content Skill for an approved Site Proposal"
+    )
+    skill.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    skill.add_argument("proposal_id", help="ID of the approved Site Proposal")
     return parser
 
 
@@ -174,5 +180,18 @@ def main(argv=None):
             label = "Approved" if status == "approved" else "Unapproved"
             print(f"{label} Site Proposal: {proposal['id']}")
         print(f"Approval decisions saved to {artifact}")
+        return 0
+    if args.command == "skill":
+        print(PROCESSING_NOTICE)
+        try:
+            path = generate_content_skill(
+                args.snapshot,
+                args.proposal_id,
+                OpenCodeModel(title="Generate evidence-based Content Skill"),
+            )
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            print(f"Content Skill generation failed: {error}", file=sys.stderr)
+            return 1
+        print(f"Content Skill saved to {path}")
         return 0
     return 2
