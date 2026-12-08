@@ -7,6 +7,12 @@ from .content_skills import generate_content_skill
 from .crawl import crawl_site
 from .model import OpenCodeModel
 from .proposals import approve_site_proposals, generate_site_proposals, read_site_proposals
+from .skill_tests import (
+    approve_content_skill,
+    propose_skill_tests,
+    read_content_skill_tests,
+    run_skill_tests,
+)
 from .summaries import PROCESSING_NOTICE, generate_page_summaries
 
 
@@ -60,6 +66,35 @@ def build_parser():
     )
     skill.add_argument("snapshot", help="directory containing a Crawl Snapshot")
     skill.add_argument("proposal_id", help="ID of the approved Site Proposal")
+    skill_tests = commands.add_parser(
+        "skill-tests", help="propose editable, source-grounded tests for a Content Skill"
+    )
+    skill_tests.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    skill_tests.add_argument("proposal_id", help="ID of the approved Site Proposal")
+    skill_test = commands.add_parser(
+        "skill-test", help="run reviewed Skill Test cases and save a result report"
+    )
+    skill_test.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    skill_test.add_argument("proposal_id", help="ID of the approved Site Proposal")
+    skill_approve = commands.add_parser(
+        "skill-approve", help="approve a tested Content Skill"
+    )
+    skill_approve.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    skill_approve.add_argument("proposal_id", help="ID of the Content Skill to approve")
+    skill_approve.add_argument(
+        "--accept-failures",
+        action="store_true",
+        help="explicitly accept Skill Test failures",
+    )
+    skill_approve.add_argument(
+        "--limitations",
+        help="known limitations recorded when accepting failed Skill Tests",
+    )
+    skill_review = commands.add_parser(
+        "skill-review", help="inspect Skill Test results and Content Skill approval state"
+    )
+    skill_review.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    skill_review.add_argument("proposal_id", help="ID of the Content Skill to review")
     return parser
 
 
@@ -193,5 +228,95 @@ def main(argv=None):
             print(f"Content Skill generation failed: {error}", file=sys.stderr)
             return 1
         print(f"Content Skill saved to {path}")
+        return 0
+    if args.command == "skill-tests":
+        print(PROCESSING_NOTICE)
+        try:
+            path = propose_skill_tests(
+                args.snapshot,
+                args.proposal_id,
+                OpenCodeModel(title="Propose source-grounded Content Skill Tests"),
+            )
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            print(f"Skill Test proposal failed: {error}", file=sys.stderr)
+            return 1
+        print(f"Review and edit Skill Test cases before running them: {path}")
+        return 0
+    if args.command == "skill-test":
+        print(PROCESSING_NOTICE)
+        try:
+            execution = run_skill_tests(
+                args.snapshot,
+                args.proposal_id,
+                OpenCodeModel(title="Run Content Skill Test case"),
+            )
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            print(f"Skill Test execution failed: {error}", file=sys.stderr)
+            return 1
+        for case in execution["cases"]:
+            print(f"{case['status'].title()} Skill Test: {case['id']} [{case['category']}]")
+            for finding in case["findings"]:
+                print(f"  - {finding}")
+        print(
+            f"Skill Test results: {execution['passed']} passed, {execution['failed']} failed."
+        )
+        return 0
+    if args.command == "skill-approve":
+        try:
+            artifact, approval = approve_content_skill(
+                args.snapshot,
+                args.proposal_id,
+                accept_failures=args.accept_failures,
+                limitations=args.limitations,
+            )
+        except (OSError, TypeError, ValueError) as error:
+            print(f"Content Skill approval failed: {error}", file=sys.stderr)
+            return 1
+        if approval["status"] == "approved_with_accepted_failures":
+            print(f"Content Skill approved with accepted failures: {args.proposal_id}")
+        else:
+            print(f"Content Skill approved: {args.proposal_id}")
+        print(f"Skill Test approval saved to {artifact}")
+        return 0
+    if args.command == "skill-review":
+        try:
+            data = read_content_skill_tests(args.snapshot, args.proposal_id)
+        except (OSError, TypeError, ValueError) as error:
+            print(f"Content Skill review failed: {error}", file=sys.stderr)
+            return 1
+        approval = data.get("approval")
+        status = (
+            approval.get("status", "unapproved")
+            if isinstance(approval, dict)
+            else "unapproved"
+        )
+        approval_label = f"Content Skill approval: {status}"
+        if not data.get("execution_current", False):
+            approval_label += " (Skill Tests are stale; rerun before approval)"
+        print(approval_label)
+        skill_execution = data.get("execution")
+        if not isinstance(skill_execution, dict):
+            print("Skill Tests have not been run.")
+            return 0
+        print(
+            f"Skill Test results: {skill_execution.get('passed', 0)} passed, "
+            f"{skill_execution.get('failed', 0)} failed."
+        )
+        cases = skill_execution.get("cases")
+        if isinstance(cases, list):
+            for case in cases:
+                if not isinstance(case, dict):
+                    continue
+                print(
+                    f"{case.get('id', '(missing id)')} "
+                    f"[{case.get('status', 'unknown')}] "
+                    f"(category: {case.get('category', '(unknown category)')})"
+                )
+                for finding in case.get("findings", []):
+                    print(f"  - {finding}")
+        if isinstance(approval, dict):
+            acceptance = approval.get("failure_acceptance")
+            if isinstance(acceptance, dict):
+                print(f"Accepted limitations: {acceptance.get('limitations', '')}")
         return 0
     return 2
