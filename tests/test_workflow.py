@@ -190,6 +190,87 @@ class WorkflowAcceptanceTests(unittest.TestCase):
                 first["snapshot_id"],
             )
 
+    def test_multiple_seed_urls_share_one_bounded_deduplicated_snapshot(self):
+        with TemporaryDirectory() as temp_dir:
+            snapshot = Path(temp_dir) / "run"
+            self.invoke(
+                [
+                    "capture",
+                    f"{self.base_url}/scope/",
+                    f"{self.base_url}/scope/static",
+                    "--output",
+                    str(snapshot),
+                    "--boundary",
+                    f"{self.base_url}/scope",
+                    "--allow-private",
+                    "--max-seconds",
+                    "20",
+                ]
+            )
+
+            manifest = json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))
+            report = json.loads((snapshot / "crawl-report.json").read_text(encoding="utf-8"))
+            captured = [page for page in report["pages"] if page["status"] == "captured"]
+            urls = [page["url"] for page in captured]
+            self.assertEqual(
+                manifest["source_urls"],
+                [f"{self.base_url}/scope/", f"{self.base_url}/scope/static"],
+            )
+            self.assertEqual(manifest["source_url"], f"{self.base_url}/scope/")
+            self.assertEqual(urls.count(f"{self.base_url}/scope/static"), 1)
+            self.assertTrue((snapshot / "pages" / "scope.md").is_file())
+            self.assertTrue((snapshot / "pages" / "scope" / "static.md").is_file())
+            outside_seed = self.invoke(
+                [
+                    "capture",
+                    f"{self.base_url}/scope/",
+                    f"{self.base_url}/outside",
+                    "--output",
+                    str(Path(temp_dir) / "invalid"),
+                    "--boundary",
+                    f"{self.base_url}/scope",
+                    "--allow-private",
+                ],
+                expected=1,
+            )
+            self.assertIn("boundary must include every seed", outside_seed[1])
+
+            partial = Path(temp_dir) / "partial"
+            self.invoke(
+                [
+                    "capture",
+                    f"{self.base_url}/scope/private",
+                    f"{self.base_url}/scope/static",
+                    "--output",
+                    str(partial),
+                    "--boundary",
+                    f"{self.base_url}/scope",
+                    "--allow-private",
+                    "--max-seconds",
+                    "20",
+                ]
+            )
+            partial_manifest = json.loads(
+                (partial / "snapshot.json").read_text(encoding="utf-8")
+            )
+            partial_report = json.loads(
+                (partial / "crawl-report.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("response_status", partial_manifest)
+            self.assertEqual(
+                partial_manifest["source_urls"],
+                [
+                    f"{self.base_url}/scope/private",
+                    f"{self.base_url}/scope/static",
+                ],
+            )
+            self.assertTrue(
+                any(
+                    page["status"] == "captured" and page["url"].endswith("/scope/static")
+                    for page in partial_report["pages"]
+                )
+            )
+
     def test_controlled_source_site_can_complete_reviewed_workflow(self):
         with TemporaryDirectory() as temp_dir:
             snapshot = Path(temp_dir) / "run"

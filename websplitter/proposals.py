@@ -1,9 +1,9 @@
 import json
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .json_response import parse_json_object
 from .provenance import archive_revision, artifact_is_current, provenance, status
 from .summaries import PROCESSING_NOTICE, page_evidence_context
 
@@ -11,16 +11,7 @@ _LENSES = {"topic", "audience", "task", "journey", "other"}
 
 
 def _extract_json(response: str) -> dict[str, Any]:
-    if not isinstance(response, str):
-        raise TypeError("model response must be text")
-    candidate = response.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", candidate, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        candidate = fenced.group(1)
-    result = json.loads(candidate)
-    if not isinstance(result, dict):
-        raise TypeError("model response must be a JSON object")
-    return result
+    return parse_json_object(response)
 
 
 def _summary_evidence(page: Any, source_evidence: set[str]) -> dict[str, set[str]]:

@@ -15,9 +15,12 @@ PAGE = b"""<!doctype html>
 <meta name="author" content="Riley Example">
 <meta name="description" content="Notes from the field">
 <style>body { color: red }</style></head>
-<body><header>Company header <img src="/assets/header.png" alt="Site logo"></header><nav>Home | About</nav>
-<main><article><h1>Field Notes</h1><p>Read the
+<body><header>Company header <img src="/assets/header.png" alt="Site logo"></header>
+<nav>Global navigation</nav><aside class="global-navigation">Global aside navigation</aside>
+<main><nav aria-label="Breadcrumb"><a href="/">Home</a> &gt; <a href="#stories">Stories</a></nav>
+<article><h1>Field Notes</h1><p>Read the
 <a href="/stories/river">river story</a>.</p><h2>Observations</h2>
+<aside class="related-content"><p><a href="#related">Related river story</a></p></aside>
 <ul><li>Water levels rose.</li><li>Birds returned.</li></ul>
 <table><thead><tr><th>Month</th><th>Level</th></tr></thead>
 <tbody><tr><td>June</td><td>High</td></tr></tbody></table>
@@ -38,6 +41,18 @@ URL_TEST_PAGE = b"""<html><body><main><article>
 <a href="/variant?edition=two">Two</a>
 <a href="/variant?edition=two&utm_source=email">Tracked two</a>
 </article></main></body></html>"""
+INCOMPLETE_PAGE = (
+    b"<html><body><main><article><h1>Loading</h1><p>Please wait.</p></article></main>"
+    + b"<script>" + (b"placeholder(); " * 100) + b"</script></body></html>"
+)
+CLUTTERED_PAGE = (
+    b"<html><body><main><article><h1>Directory</h1>"
+    + b"".join(
+        f'<p><a href="/stories/{index}">Related story {index}</a></p>'.encode()
+        for index in range(15)
+    )
+    + b"</article></main></body></html>"
+)
 FAILURES_PAGE = b"""<html><body><main><article>
 <h1>Failure cases</h1>
 <a href="/private">Private</a>
@@ -71,13 +86,21 @@ document.querySelector("#root").innerHTML =
 </script></body></html>"""
 JAVASCRIPT_EMPTY_PAGE = b"""<!doctype html><html><body><main></main>
 <script>throw new Error("rendering did not produce page content");</script></body></html>"""
+JAVASCRIPT_PLACEHOLDER_PAGE = b"""<!doctype html><html><body><main id="app">
+<h1>Loading</h1><p>Please wait...</p></main><script>
+document.querySelector("#app").innerHTML =
+  '<article><h1>Complete habitat guide</h1>' +
+  '<p>Native plants restore wetland habitats for birds.</p></article>';
+</script></body></html>"""
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
     requested_paths: ClassVar[set[str]] = set()
+    request_counts: ClassVar[dict[str, int]] = {}
 
     def do_GET(self):
         self.requested_paths.add(self.path)
+        self.request_counts[self.path] = self.request_counts.get(self.path, 0) + 1
         if self.path == "/scope/redirect":
             self.send_response(302)
             self.send_header("Location", "/outside")
@@ -107,6 +130,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
             )
         elif self.path == "/url-tests":
             body, status, content_type = URL_TEST_PAGE, 200, "text/html"
+        elif self.path == "/incomplete":
+            body, status, content_type = INCOMPLETE_PAGE, 200, "text/html"
+        elif self.path == "/cluttered":
+            body, status, content_type = CLUTTERED_PAGE, 200, "text/html"
         elif self.path == "/failures":
             body, status, content_type = FAILURES_PAGE, 200, "text/html"
         elif self.path == "/scope":
@@ -125,6 +152,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             body, status, content_type = JAVASCRIPT_POLICY_PAGE, 200, "text/html"
         elif self.path == "/javascript-empty":
             body, status, content_type = JAVASCRIPT_EMPTY_PAGE, 200, "text/html"
+        elif self.path == "/javascript-placeholder":
+            body, status, content_type = JAVASCRIPT_PLACEHOLDER_PAGE, 200, "text/html"
         if self.path == "/robots.txt":
             body, status, content_type = (
                 f"User-agent: *\nDisallow: /disallowed\nAllow: /\nSitemap: http://127.0.0.1:{self.server.server_port}/sitemap.xml\n".encode(),
@@ -159,6 +188,8 @@ class FixtureHandler(BaseHTTPRequestHandler):
             "/sitemap.xml",
             "/pages.xml",
             "/url-tests",
+            "/incomplete",
+            "/cluttered",
             "/failures",
             "/scope",
             "/scope/inside",
@@ -166,6 +197,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
             "/javascript",
             "/javascript-policy",
             "/javascript-empty",
+            "/javascript-placeholder",
             "/alias?edition=one",
         } and not self.path.startswith("/variant?"):
             body, status, content_type = PAGE, 200, "text/html; charset=utf-8"
@@ -235,7 +267,12 @@ class CaptureCliTests(unittest.TestCase):
             self.assertIn("| Month | Level |", page)
             self.assertIn("| June | High |", page)
             self.assertIn("[river story](/stories/river)", page)
+            self.assertIn("[Home](/)", page)
+            self.assertIn("[Stories](#stories)", page)
+            self.assertIn("[Related river story](#related)", page)
             self.assertNotIn("Company header", page)
+            self.assertNotIn("Global navigation", page)
+            self.assertNotIn("Global aside navigation", page)
             self.assertNotIn("Global footer", page)
             self.assertNotIn("color: red", page)
             self.assertNotIn("<article", page)
@@ -417,6 +454,36 @@ class CaptureCliTests(unittest.TestCase):
             self.assertEqual(failure["status"], "failed")
             self.assertIn("after JavaScript rendering", failure["reason"])
 
+    def test_javascript_rendering_replaces_partial_placeholder_content(self):
+        seed = f"http://127.0.0.1:{self.server.server_port}/javascript-placeholder"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(seed, output, allow_private=True)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = output / "pages" / "javascript-placeholder.md"
+            content = page.read_text(encoding="utf-8")
+            self.assertIn("# Complete habitat guide", content)
+            self.assertNotIn("Please wait", content)
+
+    def test_complete_static_content_does_not_require_browser_rendering(self):
+        with TemporaryDirectory() as temp_dir:
+            FixtureHandler.request_counts.clear()
+            result = self.capture_url(
+                f"http://127.0.0.1:{self.server.server_port}/stories/river",
+                Path(temp_dir) / "snapshot",
+                allow_private=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(FixtureHandler.request_counts["/stories/river"], 1)
+            report = json.loads(
+                (Path(temp_dir) / "snapshot" / "crawl-report.json").read_text(encoding="utf-8")
+            )
+            story = next(
+                page for page in report["pages"] if page["url"].endswith("/stories/river")
+            )
+            self.assertEqual(story["extraction_flags"], [])
+
     def test_javascript_renderer_does_not_fetch_resources_outside_the_boundary(self):
         base = f"http://127.0.0.1:{self.server.server_port}"
         seed = f"{base}/scope/javascript-resource"
@@ -527,6 +594,35 @@ class CaptureCliTests(unittest.TestCase):
             self.assertIn("site boundary", outside_page["reason"])
             self.assertEqual(asset["status"], "failed")
             self.assertIn("byte page limit", asset["reason"])
+
+    def test_crawl_report_flags_likely_incomplete_or_cluttered_clean_pages(self):
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(
+                f"{base}/incomplete",
+                output,
+                allow_private=True,
+                options=("--boundary", f"{base}/"),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            page = next(item for item in report["pages"] if item["url"].endswith("/incomplete"))
+            self.assertTrue(
+                any("very little readable text" in flag for flag in page["extraction_flags"])
+            )
+
+            cluttered = Path(temp_dir) / "cluttered"
+            result = self.capture_url(
+                f"{base}/cluttered",
+                cluttered,
+                allow_private=True,
+                options=("--boundary", f"{base}/"),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((cluttered / "crawl-report.json").read_text(encoding="utf-8"))
+            page = next(item for item in report["pages"] if item["url"].endswith("/cluttered"))
+            self.assertTrue(any("dominated by links" in flag for flag in page["extraction_flags"]))
 
     def test_configured_path_boundary_includes_descendants_but_excludes_siblings(self):
         base = f"http://127.0.0.1:{self.server.server_port}"

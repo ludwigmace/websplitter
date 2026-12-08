@@ -1,7 +1,8 @@
 # Websplitter
 
-Websplitter creates an inspectable, bounded Crawl Snapshot from a publicly accessible
-seed page. It uses Python's standard library and does not render JavaScript.
+Websplitter creates an inspectable, bounded Crawl Snapshot from one or more publicly
+accessible seed pages. Crawling uses Python's standard library; optional headless
+Chromium rendering is available for clearly incomplete JavaScript app shells.
 
 ## Complete OpenCode workflow
 
@@ -13,6 +14,8 @@ pauses for Site Proposal approval before Content Skill generation and for Skill 
 review before Content Skill approval. Extraction and summary quality remain inspectable
 without requiring approval. Crawled content may be processed by the model provider
 configured for OpenCode; processing is not guaranteed to be local-only.
+Each capture, summary, proposal, proposal-review, Content Skill, and Skill Test stage
+also has an independently invokable OpenCode skill under `.opencode/skills/`.
 
 The workflow is optional. Every stage command below remains independently usable for
 targeted work or existing snapshots.
@@ -20,8 +23,13 @@ targeted work or existing snapshots.
 ## Capture a Source Site
 
 ```powershell
-python -m websplitter capture https://example.com/story --output .\workspace\run-001
+python -m websplitter capture https://example.com/story https://example.com/about `
+  --output .\workspace\run-001
 ```
+
+All seeds in one Crawl Snapshot must fit the configured boundary; choose separate
+snapshots if seeds need different boundaries. Duplicate normalized and canonical URLs
+are deduplicated across seeds.
 
 By default, the capture follows same-site links and URLs in the site's `robots.txt`
 sitemaps, up to 20 pages, two link levels, and 60 seconds. Use `--max-pages`,
@@ -41,7 +49,9 @@ seed origin. `--allow-private` disables the private-host check; use it only for 
 local fixtures or test servers.
 
 Pages with no readable content in their initial HTML are rendered in a headless
-Chromium browser. Install the optional browser dependency and browser binary with
+Chromium browser. Rendering is also triggered for clearly incomplete placeholder or
+short app-shell content, while ordinary readable static pages are left alone. Install
+the optional browser dependency and browser binary with
 `python -m pip install ".[render]"` and `python -m playwright install chromium`.
 Rendering uses a fresh unauthenticated browser context and applies the same configured
 site boundary, robots rules, and crawl deadline; browser requests outside those rules
@@ -52,6 +62,9 @@ The output directory contains `snapshot.json` with crawl limits and page count;
 `assets.json` with linked Asset provenance and metadata; and `crawl-report.json` with
 the outcomes of pages, Assets, and sitemaps. Original Asset bytes are kept under
 `assets/`. Raw page HTML and visual styles are not written to the workspace.
+Captured pages include advisory `extraction_flags` in `crawl-report.json` when the Clean
+Page is unusually sparse relative to a substantial response or is dominated by links.
+Each flag explains the signal to inspect; these notes do not block later stages.
 
 Each Crawl Snapshot has a unique `snapshot_id`. Reusing an output directory keeps the
 previous point-in-time files under `history/<snapshot_id>/` and places the new snapshot
