@@ -1,0 +1,188 @@
+import hashlib
+import json
+import subprocess
+import sys
+import threading
+import unittest
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+PAGE = b"""<!doctype html>
+<html><head><title>Field Notes</title>
+<meta name="author" content="Riley Example">
+<meta name="description" content="Notes from the field">
+<style>body { color: red }</style></head>
+<body><header>Company header <img src="/assets/header.png" alt="Site logo"></header><nav>Home | About</nav>
+<main><article><h1>Field Notes</h1><p>Read the
+<a href="/stories/river">river story</a>.</p><h2>Observations</h2>
+<ul><li>Water levels rose.</li><li>Birds returned.</li></ul>
+<table><thead><tr><th>Month</th><th>Level</th></tr></thead>
+<tbody><tr><td>June</td><td>High</td></tr></tbody></table>
+<img src="/assets/map.png" alt="River map">
+<img src="/disallowed/asset.png" alt="Robots-blocked asset">
+<img src="https://outside.example/private.png" alt="Out-of-boundary image">
+<p><a href="/assets/report.pdf">Download the field report</a></p>
+</article></main>
+<footer>Global footer</footer></body></html>"""
+IMAGE = b"\x89PNG\r\n\x1a\noriginal-image-bytes"
+CHROME_IMAGE = b"\x89PNG\r\n\x1a\nsite-logo"
+PDF = b"%PDF-1.7\noriginal-document-bytes"
+
+
+class FixtureHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/private":
+            body, status, content_type = b"Sign-in required", 401, "text/html"
+        elif self.path == "/unsupported":
+            body, status, content_type = IMAGE, 200, "image/png"
+        if self.path == "/robots.txt":
+            body, status, content_type = b"User-agent: *\nDisallow: /disallowed\nAllow: /\n", 200, "text/plain"
+        elif self.path == "/assets/map.png":
+            body, status, content_type = IMAGE, 200, "image/png"
+        elif self.path == "/assets/header.png":
+            body, status, content_type = CHROME_IMAGE, 200, "image/png"
+        elif self.path == "/assets/report.pdf":
+            body, status, content_type = PDF, 200, "application/pdf"
+        elif self.path not in {"/private", "/unsupported"}:
+            body, status, content_type = PAGE, 200, "text/html; charset=utf-8"
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class CaptureCliTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.seed_url = f"http://127.0.0.1:{cls.server.server_port}/"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+
+    def run_capture(self, output):
+        return self.capture_url(self.seed_url, output, allow_private=True)
+
+    def capture_url(self, url, output, allow_private=False):
+        args = [
+            sys.executable,
+            "-m",
+            "websplitter",
+            "capture",
+            url,
+            "--output",
+            str(output),
+        ]
+        if allow_private:
+            args.append("--allow-private")
+        return subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_seed_creates_inspectable_snapshot_and_semantic_clean_page(self):
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.run_capture(output)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            snapshot = json.loads((output / "snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["source_url"], self.seed_url)
+            self.assertEqual(snapshot["response_status"], 200)
+            self.assertEqual(snapshot["content_hash"], hashlib.sha256(PAGE).hexdigest())
+            datetime.fromisoformat(snapshot["fetched_at"])
+
+            page = (output / "pages" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("# Field Notes", page)
+            self.assertIn("## Observations", page)
+            self.assertIn("- Water levels rose.", page)
+            self.assertIn("| Month | Level |", page)
+            self.assertIn("| June | High |", page)
+            self.assertIn("[river story](/stories/river)", page)
+            self.assertNotIn("Company header", page)
+            self.assertNotIn("Global footer", page)
+            self.assertNotIn("color: red", page)
+            self.assertNotIn("<article", page)
+
+            metadata = json.loads(
+                (output / "pages" / "metadata.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(metadata["author"], "Riley Example")
+            self.assertEqual(metadata["description"], "Notes from the field")
+
+    def test_linked_assets_are_preserved_with_source_relationships(self):
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.run_capture(output)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assets = json.loads((output / "assets.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(assets), 2)
+            image = next(asset for asset in assets if asset["filename"] == "map.png")
+            document = next(asset for asset in assets if asset["filename"] == "report.pdf")
+            self.assertEqual(image["source_page_url"], self.seed_url)
+            self.assertEqual(image["alt"], "River map")
+            self.assertEqual(image["media_type"], "image/png")
+            self.assertEqual((output / image["path"]).read_bytes(), IMAGE)
+            self.assertEqual(document["media_type"], "application/pdf")
+            self.assertEqual((output / document["path"]).read_bytes(), PDF)
+            self.assertEqual(document["relationship"], "linked-document")
+
+    def test_inaccessible_and_unsupported_seeds_fail_clearly(self):
+        with TemporaryDirectory() as temp_dir:
+            inaccessible = self.capture_url(
+                f"http://127.0.0.1:{self.server.server_port}/private",
+                Path(temp_dir) / "inaccessible",
+                allow_private=True,
+            )
+            unsupported = self.capture_url(
+                f"http://127.0.0.1:{self.server.server_port}/unsupported",
+                Path(temp_dir) / "unsupported",
+                allow_private=True,
+            )
+
+        self.assertNotEqual(inaccessible.returncode, 0)
+        self.assertIn("inaccessible (HTTP 401)", inaccessible.stderr)
+        self.assertNotEqual(unsupported.returncode, 0)
+        self.assertIn("unsupported seed content type: image/png", unsupported.stderr)
+
+    def test_private_hosts_are_not_requested_by_default(self):
+        with TemporaryDirectory() as temp_dir:
+            result = self.capture_url(
+                self.seed_url,
+                Path(temp_dir) / "blocked",
+                allow_private=False,
+            )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("private or local hosts are blocked", result.stderr)
+
+    def test_seed_disallowed_by_robots_is_not_captured(self):
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "disallowed"
+            result = self.capture_url(
+                f"http://127.0.0.1:{self.server.server_port}/disallowed",
+                output,
+                allow_private=True,
+            )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("disallowed by robots.txt", result.stderr)
+        self.assertFalse((output / "snapshot.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
