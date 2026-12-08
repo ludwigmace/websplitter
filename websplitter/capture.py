@@ -322,6 +322,104 @@ def _fetch(
     return status, content_type, body
 
 
+def _render_page(url, allow_private, boundary_url, robots, timeout):
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+        from playwright.sync_api import sync_playwright
+    except ImportError as error:
+        raise CaptureError(
+            "JavaScript rendering requires the optional browser dependencies; "
+            "install websplitter[render] and run playwright install chromium"
+        ) from error
+
+    blocked_navigation = []
+    request_count = 0
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=True,
+                timeout=max(1, int(timeout * 1000)),
+            )
+            try:
+                context = browser.new_context(
+                    service_workers="block",
+                    user_agent="Websplitter/0.1 (+public content capture)",
+                )
+                page = context.new_page()
+
+                def check_request(route):
+                    nonlocal request_count
+                    request = route.request
+                    request_count += 1
+                    reason = None
+                    parsed = urllib.parse.urlsplit(request.url)
+                    if request_count > 100:
+                        reason = "browser request limit reached"
+                    elif parsed.scheme in {"data", "blob", "about"}:
+                        route.continue_()
+                        return
+                    elif request.resource_type in {"image", "media", "font"}:
+                        route.abort()
+                        return
+                    elif parsed.scheme not in {"http", "https"}:
+                        reason = "browser request uses an unsupported URL scheme"
+                    elif not _within_boundary(request.url, boundary_url):
+                        reason = "browser request is outside the configured site boundary"
+                    elif not robots.can_fetch("Websplitter", request.url):
+                        reason = "browser request is disallowed by robots.txt"
+                    else:
+                        try:
+                            _validate_url(request.url, allow_private)
+                        except CaptureError as error:
+                            reason = str(error)
+
+                    if reason:
+                        if request.is_navigation_request():
+                            blocked_navigation.append(reason)
+                        route.abort("blockedbyclient")
+                    else:
+                        route.continue_()
+
+                page.route("**/*", check_request)
+                response = page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=max(1, int(timeout * 1000)),
+                )
+                if blocked_navigation:
+                    raise CaptureError(blocked_navigation[0])
+                if response and response.status in {401, 403}:
+                    raise CaptureError(
+                        f"inaccessible (HTTP {response.status}); authenticated content is not fetched"
+                    )
+                if response and not 200 <= response.status < 300:
+                    raise CaptureError(f"browser rendering returned HTTP {response.status}")
+                if response is None:
+                    raise CaptureError("browser rendering returned no page response")
+                try:
+                    page.wait_for_load_state(
+                        "networkidle",
+                        timeout=max(1, min(5000, int(timeout * 1000))),
+                    )
+                except PlaywrightTimeoutError:
+                    pass
+                if blocked_navigation:
+                    raise CaptureError(blocked_navigation[0])
+                source_body = response.body()
+                if len(source_body) > MAX_PAGE_BYTES:
+                    raise CaptureError(
+                        f"rendered page exceeds the {MAX_PAGE_BYTES}-byte page limit"
+                    )
+                return page.content(), response.status, source_body
+            finally:
+                browser.close()
+    except CaptureError:
+        raise
+    except (PlaywrightError, OSError) as error:
+        raise CaptureError(f"browser rendering failed: {error}") from error
+
+
 def _check_robots(seed_url, allow_private, check_seed=True, timeout=15):
     parsed = urllib.parse.urlsplit(seed_url)
     robots_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/robots.txt", "", ""))
