@@ -29,23 +29,105 @@ PAGE = b"""<!doctype html>
 IMAGE = b"\x89PNG\r\n\x1a\noriginal-image-bytes"
 CHROME_IMAGE = b"\x89PNG\r\n\x1a\nsite-logo"
 PDF = b"%PDF-1.7\noriginal-document-bytes"
+STORY_PAGE = b"<html><body><main><article><h1>River story</h1><p>River detail.</p></article></main></body></html>"
+URL_TEST_PAGE = b"""<html><body><main><article>
+<h1>URL variants</h1>
+<a href="/alias?edition=one">Alias</a>
+<a href="/variant?edition=one#chapter">One</a>
+<a href="/variant?edition=two">Two</a>
+<a href="/variant?edition=two&utm_source=email">Tracked two</a>
+</article></main></body></html>"""
+FAILURES_PAGE = b"""<html><body><main><article>
+<h1>Failure cases</h1>
+<a href="/private">Private</a>
+<a href="/disallowed/page">Robots blocked</a>
+<a href="https://outside.example/page">Outside</a>
+<img src="/assets/map.png" alt="Too large">
+</article></main></body></html>"""
+BOUNDARY_PAGE = b"""<html><body><main><article>
+<h1>Boundary</h1>
+<a href="/scope/inside">Inside</a>
+<a href="/outside">Outside</a>
+<a href="/scope/redirect">Redirect outside</a>
+</article></main></body></html>"""
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/private":
+        if self.path == "/scope/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/outside")
+            self.end_headers()
+            return
+        if self.path == "/stories/river":
+            body, status, content_type = STORY_PAGE, 200, "text/html"
+        elif self.path == "/private":
             body, status, content_type = b"Sign-in required", 401, "text/html"
         elif self.path == "/unsupported":
             body, status, content_type = IMAGE, 200, "image/png"
+        elif self.path == "/alias?edition=one":
+            body, status, content_type = (
+                (
+                    b'<html><head><link rel="canonical" href="/variant?edition=one"></head>'
+                    b"<body><main><article><h1>Alias content</h1></article></main></body></html>"
+                ),
+                200,
+                "text/html",
+            )
+        elif self.path.startswith("/variant?"):
+            edition = self.path.partition("=")[2].split("#", 1)[0]
+            body, status, content_type = (
+                f"<html><body><main><article><h1>Edition {edition}</h1></article></main></body></html>".encode(),
+                200,
+                "text/html",
+            )
+        elif self.path == "/url-tests":
+            body, status, content_type = URL_TEST_PAGE, 200, "text/html"
+        elif self.path == "/failures":
+            body, status, content_type = FAILURES_PAGE, 200, "text/html"
+        elif self.path == "/scope":
+            body, status, content_type = BOUNDARY_PAGE, 200, "text/html"
+        elif self.path == "/scope/inside":
+            body, status, content_type = STORY_PAGE, 200, "text/html"
         if self.path == "/robots.txt":
-            body, status, content_type = b"User-agent: *\nDisallow: /disallowed\nAllow: /\n", 200, "text/plain"
+            body, status, content_type = (
+                f"User-agent: *\nDisallow: /disallowed\nAllow: /\nSitemap: http://127.0.0.1:{self.server.server_port}/sitemap.xml\n".encode(),
+                200,
+                "text/plain",
+            )
+        elif self.path == "/sitemap.xml":
+            body, status, content_type = (
+                f"<sitemapindex><sitemap><loc>http://127.0.0.1:{self.server.server_port}/pages.xml</loc></sitemap></sitemapindex>".encode(),
+                200,
+                "application/xml",
+            )
+        elif self.path == "/pages.xml":
+            body, status, content_type = (
+                f"<urlset><url><loc>http://127.0.0.1:{self.server.server_port}/sitemap-only</loc></url></urlset>".encode(),
+                200,
+                "application/xml",
+            )
         elif self.path == "/assets/map.png":
             body, status, content_type = IMAGE, 200, "image/png"
         elif self.path == "/assets/header.png":
             body, status, content_type = CHROME_IMAGE, 200, "image/png"
         elif self.path == "/assets/report.pdf":
             body, status, content_type = PDF, 200, "application/pdf"
-        elif self.path not in {"/private", "/unsupported"}:
+        elif self.path in {"/stories/river", "/sitemap-only"}:
+            body, status, content_type = STORY_PAGE, 200, "text/html"
+        elif self.path not in {
+            "/private",
+            "/unsupported",
+            "/stories/river",
+            "/sitemap-only",
+            "/sitemap.xml",
+            "/pages.xml",
+            "/url-tests",
+            "/failures",
+            "/scope",
+            "/scope/inside",
+            "/alias?edition=one",
+        } and not self.path.startswith("/variant?"):
             body, status, content_type = PAGE, 200, "text/html; charset=utf-8"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -74,7 +156,7 @@ class CaptureCliTests(unittest.TestCase):
     def run_capture(self, output):
         return self.capture_url(self.seed_url, output, allow_private=True)
 
-    def capture_url(self, url, output, allow_private=False):
+    def capture_url(self, url, output, allow_private=False, options=()):
         args = [
             sys.executable,
             "-m",
@@ -86,6 +168,7 @@ class CaptureCliTests(unittest.TestCase):
         ]
         if allow_private:
             args.append("--allow-private")
+        args.extend(options)
         return subprocess.run(
             args,
             capture_output=True,
@@ -117,9 +200,7 @@ class CaptureCliTests(unittest.TestCase):
             self.assertNotIn("color: red", page)
             self.assertNotIn("<article", page)
 
-            metadata = json.loads(
-                (output / "pages" / "metadata.json").read_text(encoding="utf-8")
-            )
+            metadata = json.loads((output / "pages" / "metadata.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["author"], "Riley Example")
             self.assertEqual(metadata["description"], "Notes from the field")
 
@@ -179,9 +260,170 @@ class CaptureCliTests(unittest.TestCase):
                 allow_private=True,
             )
 
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("disallowed by robots.txt", result.stderr)
-        self.assertFalse((output / "snapshot.json").exists())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("disallowed by robots.txt", result.stderr)
+            self.assertFalse((output / "snapshot.json").exists())
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            seed_outcome = next(
+                page for page in report["pages"] if page["url"].endswith("/disallowed")
+            )
+            self.assertEqual(seed_outcome["status"], "skipped")
+            self.assertIn("robots.txt", seed_outcome["reason"])
+
+    def test_capture_follows_same_site_links_and_writes_a_clean_page_per_url(self):
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(
+                self.seed_url,
+                output,
+                allow_private=True,
+                options=("--max-seconds", "10"),
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            story = output / "pages" / "stories" / "river.md"
+            self.assertTrue(story.exists())
+            self.assertEqual(story.read_text(encoding="utf-8"), "# River story\n\nRiver detail.\n")
+            story_metadata = json.loads(
+                (output / "pages" / "stories" / "river.metadata.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                story_metadata["source_url"],
+                f"http://127.0.0.1:{self.server.server_port}/stories/river",
+            )
+            self.assertEqual(story_metadata["response_status"], 200)
+            self.assertEqual(story_metadata["content_hash"], hashlib.sha256(STORY_PAGE).hexdigest())
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            captured = [page for page in report["pages"] if page["status"] == "captured"]
+            self.assertEqual(
+                {page["url"] for page in captured},
+                {
+                    self.seed_url,
+                    f"http://127.0.0.1:{self.server.server_port}/stories/river",
+                    f"http://127.0.0.1:{self.server.server_port}/sitemap-only",
+                },
+            )
+            sitemap = next(entry for entry in report["sitemaps"] if entry.get("discovered") == 1)
+            self.assertEqual(sitemap["discovered"], 1)
+            snapshot = json.loads((output / "snapshot.json").read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["time_limit_seconds"], 10)
+
+    def test_page_and_link_depth_limits_are_reported(self):
+        with TemporaryDirectory() as temp_dir:
+            page_limited = Path(temp_dir) / "page-limited"
+            result = self.capture_url(
+                self.seed_url, page_limited, allow_private=True, options=("--max-pages", "1")
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((page_limited / "crawl-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(
+                any(
+                    page["status"] == "skipped" and page["reason"] == "page-count limit reached"
+                    for page in report["pages"]
+                )
+            )
+
+            depth_limited = Path(temp_dir) / "depth-limited"
+            result = self.capture_url(
+                self.seed_url, depth_limited, allow_private=True, options=("--max-depth", "0")
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((depth_limited / "crawl-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(
+                any(
+                    page["status"] == "skipped" and page["reason"] == "link-depth limit reached"
+                    for page in report["pages"]
+                )
+            )
+
+    def test_canonical_urls_deduplicate_but_meaningful_query_values_remain_distinct(self):
+        seed = f"http://127.0.0.1:{self.server.server_port}/url-tests"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(seed, output, allow_private=True)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            captured_urls = {
+                page["url"] for page in report["pages"] if page["status"] == "captured"
+            }
+            self.assertIn(
+                f"http://127.0.0.1:{self.server.server_port}/variant?edition=two", captured_urls
+            )
+            self.assertNotIn(
+                f"http://127.0.0.1:{self.server.server_port}/variant?edition=one", captured_urls
+            )
+            self.assertTrue(
+                any(
+                    page["status"] == "skipped" and "duplicate canonical URL" in page["reason"]
+                    for page in report["pages"]
+                )
+            )
+            self.assertTrue(
+                any(
+                    page["status"] == "skipped" and page["reason"] == "duplicate normalized URL"
+                    for page in report["pages"]
+                )
+            )
+
+    def test_inaccessible_disallowed_and_oversized_items_have_inspectable_outcomes(self):
+        seed = f"http://127.0.0.1:{self.server.server_port}/failures"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(
+                seed,
+                output,
+                allow_private=True,
+                options=("--max-asset-bytes", "10"),
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            private_page = next(
+                page for page in report["pages"] if page["url"].endswith("/private")
+            )
+            blocked_page = next(
+                page for page in report["pages"] if page["url"].endswith("/disallowed/page")
+            )
+            outside_page = next(
+                page for page in report["pages"] if "outside.example" in page["url"]
+            )
+            asset = next(
+                asset for asset in report["assets"] if asset["url"].endswith("/assets/map.png")
+            )
+            self.assertEqual(private_page["status"], "failed")
+            self.assertIn("inaccessible (HTTP 401)", private_page["reason"])
+            self.assertEqual(blocked_page["status"], "skipped")
+            self.assertIn("robots.txt", blocked_page["reason"])
+            self.assertEqual(outside_page["status"], "skipped")
+            self.assertIn("site boundary", outside_page["reason"])
+            self.assertEqual(asset["status"], "failed")
+            self.assertIn("byte page limit", asset["reason"])
+
+    def test_configured_path_boundary_includes_descendants_but_excludes_siblings(self):
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(
+                f"{base}/scope",
+                output,
+                allow_private=True,
+                options=("--boundary", f"{base}/scope"),
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            captured = {page["url"] for page in report["pages"] if page["status"] == "captured"}
+            self.assertIn(f"{base}/scope/inside", captured)
+            self.assertNotIn(f"{base}/outside", captured)
+            outside = next(page for page in report["pages"] if page["url"] == f"{base}/outside")
+            self.assertEqual(outside["status"], "skipped")
+            self.assertIn("site boundary", outside["reason"])
+            redirected = next(
+                page for page in report["pages"] if page["url"] == f"{base}/scope/redirect"
+            )
+            self.assertEqual(redirected["status"], "failed")
+            self.assertIn("redirect leaves", redirected["reason"])
 
 
 if __name__ == "__main__":

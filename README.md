@@ -1,37 +1,43 @@
 # Websplitter
 
-Websplitter captures one publicly accessible seed page as an inspectable Crawl Snapshot.
-It uses Python's standard library and does not render JavaScript.
+Websplitter creates an inspectable, bounded Crawl Snapshot from a publicly accessible
+seed page. It uses Python's standard library and does not render JavaScript.
 
-## Capture one page
+## Capture a Source Site
 
 ```powershell
 python -m websplitter capture https://example.com/story --output .\workspace\run-001
 ```
 
-By default, the capture:
+By default, the capture follows same-site links and URLs in the site's `robots.txt`
+sitemaps, up to 20 pages, two link levels, and 60 seconds. Use `--max-pages`,
+`--max-depth`, and `--max-seconds` to adjust those limits. `--max-asset-bytes` sets
+the per-Asset download limit.
 
-- checks the source site's `robots.txt` before fetching the page;
-- sends no cookies or credentials and blocks private/local network hosts;
-- saves discovered linked Assets only from the seed page's origin;
+The capture:
+
+- checks the source site's `robots.txt` before fetching pages, sitemaps, or Assets;
+- sends no cookies or credentials and blocks private/local network hosts by default;
+- stays within the configured site boundary and checks redirects against it;
+- records captured, skipped, and failed pages and Assets in `crawl-report.json`;
 - stores linked documents as original bytes without OCR or text extraction.
 
-Use `--boundary https://example.com/` to explicitly set the allowed Asset origin. The
-boundary must match the seed origin. `--allow-private` disables the private-host check;
-use it only for trusted local fixtures or test servers.
+Use `--boundary https://example.com/docs/` to narrow the boundary to a path on the
+seed origin. `--allow-private` disables the private-host check; use it only for trusted
+local fixtures or test servers.
 
-The output directory contains a human-readable `snapshot.json` with the source URL,
-fetch time, HTTP status, and SHA-256 content hash; `pages/index.md` with semantic
-content; `pages/metadata.json` with available content-significant metadata; and
-`assets.json` with linked Asset provenance and metadata. Original Asset bytes are kept
-under `assets/`. Raw page HTML and visual styles are not written to the workspace.
+The output directory contains `snapshot.json` with crawl limits and page count;
+`pages/` with one Clean Page Markdown file and provenance metadata per captured page;
+`assets.json` with linked Asset provenance and metadata; and `crawl-report.json` with
+the outcomes of pages, Assets, and sitemaps. Original Asset bytes are kept under
+`assets/`. Raw page HTML and visual styles are not written to the workspace.
 
 Unsupported or inaccessible seeds exit with a non-zero status and a reason on stderr.
 
 ## Development checks
 
 ```powershell
-python -m unittest discover -s tests -v
-python -m mypy --check-untyped-defs websplitter
-python -m ruff check websplitter tests
+python -m pytest
+python -m mypy websplitter
+python -m ruff check .
 ```
