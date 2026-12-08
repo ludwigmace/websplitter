@@ -128,13 +128,18 @@ def _validate_response(
     return {"summary": summary, "observations": observations}, issues
 
 
-def _page_evidence(markdown_path: Path, snapshot: Path, assets: list[dict[str, Any]]):
+def page_evidence_context(
+    markdown_path: Path, snapshot: Path, assets: list[dict[str, Any]]
+) -> tuple[str, dict[str, Any], set[str]]:
+    """Build the current source-evidence records used by evidence-derived stages."""
     markdown = markdown_path.read_text(encoding="utf-8")
     metadata_path = markdown_path.with_name(f"{markdown_path.stem}.metadata.json")
     metadata = (
         json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
     )
     source_url = metadata.get("source_url") or ""
+    if not isinstance(source_url, str):
+        source_url = ""
     evidence = []
     for line_number, text in enumerate(markdown.splitlines(), start=1):
         if text.strip():
@@ -176,13 +181,17 @@ def _page_evidence(markdown_path: Path, snapshot: Path, assets: list[dict[str, A
                     "note": "Only recorded Asset metadata is evidence; file contents are not interpreted.",
                 }
             )
-    context = {
+    context: dict[str, Any] = {
         "clean_page_path": markdown_path.relative_to(snapshot).as_posix(),
         "source_url": source_url,
         "metadata": metadata,
         "evidence": evidence,
     }
-    valid_evidence = {item["id"] for item in evidence}
+    valid_evidence: set[str] = set()
+    for item in evidence:
+        evidence_id = item.get("id")
+        if isinstance(evidence_id, str):
+            valid_evidence.add(evidence_id)
     return source_url, context, valid_evidence
 
 
@@ -222,7 +231,9 @@ def generate_page_summaries(
     assets = json.loads(assets_path.read_text(encoding="utf-8")) if assets_path.exists() else []
     pages = []
     for markdown_path in sorted(pages_root.rglob("*.md")):
-        source_url, context, valid_evidence = _page_evidence(markdown_path, snapshot, assets)
+        source_url, context, valid_evidence = page_evidence_context(
+            markdown_path, snapshot, assets
+        )
         issues: list[str] = []
         try:
             generated = model(_prompt(context))

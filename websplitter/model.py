@@ -38,7 +38,10 @@ def _text_from_events(output: str) -> str:
 
 
 class OpenCodeModel:
-    """Send summary prompts through the model provider configured for OpenCode."""
+    """Send prompts through the model provider configured for OpenCode."""
+
+    def __init__(self, title: str = "Generate evidence-based Page Summary"):
+        self.title = title
 
     def __call__(self, prompt: str) -> str:
         with tempfile.TemporaryDirectory(prefix="websplitter-summary-") as directory:
@@ -50,7 +53,7 @@ class OpenCodeModel:
                 "--format",
                 "json",
                 "--title",
-                "Generate evidence-based Page Summary",
+                self.title,
                 "--file",
                 str(prompt_file),
                 "Follow the attached instructions and return only the requested JSON object.",
