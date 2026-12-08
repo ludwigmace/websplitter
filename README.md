@@ -26,6 +26,13 @@ Use `--boundary https://example.com/docs/` to narrow the boundary to a path on t
 seed origin. `--allow-private` disables the private-host check; use it only for trusted
 local fixtures or test servers.
 
+Pages with no readable content in their initial HTML are rendered in a headless
+Chromium browser. Install the optional browser dependency and browser binary with
+`python -m pip install ".[render]"` and `python -m playwright install chromium`.
+Rendering uses a fresh unauthenticated browser context and applies the same configured
+site boundary, robots rules, and crawl deadline; browser requests outside those rules
+are blocked. A missing browser or rendering failure is recorded as a page failure.
+
 The output directory contains `snapshot.json` with crawl limits and page count;
 `pages/` with one Clean Page Markdown file and provenance metadata per captured page;
 `assets.json` with linked Asset provenance and metadata; and `crawl-report.json` with

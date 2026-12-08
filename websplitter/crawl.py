@@ -24,6 +24,7 @@ from .capture import (
     _content_node,
     _fetch,
     _metadata,
+    _render_page,
     _validate_url,
     _walk,
     _within_boundary,
@@ -294,7 +295,23 @@ def crawl_site(
             parser.feed(body.decode("utf-8", errors="replace"))
             markdown = _clean_markdown(parser.root)
             if not markdown.strip():
-                raise CaptureError("page contains no supported readable page content")
+                render_remaining = deadline - time.monotonic()
+                if render_remaining <= 0:
+                    raise CaptureError("crawl time limit reached before JavaScript rendering")
+                rendered_html, status, body = _render_page(
+                    url,
+                    allow_private,
+                    boundary_url,
+                    robots,
+                    render_remaining,
+                )
+                parser = DocumentParser()
+                parser.feed(rendered_html)
+                markdown = _clean_markdown(parser.root)
+                if not markdown.strip():
+                    raise CaptureError(
+                        "page contains no supported readable content after JavaScript rendering"
+                    )
         except (CaptureError, urllib.error.URLError, OSError, TimeoutError) as error:
             item.update(status="failed", reason=str(error))
             report["pages"].append(item)

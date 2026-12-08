@@ -8,6 +8,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import ClassVar
 
 PAGE = b"""<!doctype html>
 <html><head><title>Field Notes</title>
@@ -50,10 +51,33 @@ BOUNDARY_PAGE = b"""<html><body><main><article>
 <a href="/outside">Outside</a>
 <a href="/scope/redirect">Redirect outside</a>
 </article></main></body></html>"""
+JAVASCRIPT_PAGE = b"""<!doctype html>
+<html><head><title>Rendered Field Report</title>
+<meta name="description" content="A report rendered for visitors"></head>
+<body><header>Global navigation</header><main id="content"></main>
+<script>
+document.querySelector("#content").innerHTML =
+  '<article><h1>Rendered field report</h1><p>River levels are recovering.</p>' +
+  '<a href="/stories/river">Read the river story</a>' +
+  '<img src="/assets/map.png" alt="Rendered river map"></article>';
+</script></body></html>"""
+JAVASCRIPT_POLICY_PAGE = b"""<!doctype html><html><body><main id="root"></main>
+<script>
+document.querySelector("#root").innerHTML =
+  '<article><h1>Policy page</h1>' +
+  '<a href="/stories/river">In-boundary story</a>' +
+  '<a href="/disallowed/page">Robots-restricted story</a>' +
+  '<a href="https://outside.example/page">Outside story</a></article>';
+</script></body></html>"""
+JAVASCRIPT_EMPTY_PAGE = b"""<!doctype html><html><body><main></main>
+<script>throw new Error("rendering did not produce page content");</script></body></html>"""
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
+    requested_paths: ClassVar[set[str]] = set()
+
     def do_GET(self):
+        self.requested_paths.add(self.path)
         if self.path == "/scope/redirect":
             self.send_response(302)
             self.send_header("Location", "/outside")
@@ -89,6 +113,18 @@ class FixtureHandler(BaseHTTPRequestHandler):
             body, status, content_type = BOUNDARY_PAGE, 200, "text/html"
         elif self.path == "/scope/inside":
             body, status, content_type = STORY_PAGE, 200, "text/html"
+        elif self.path == "/scope/javascript-resource":
+            body, status, content_type = (
+                b'<html><body><main></main><script src="/outside-script.js"></script></body></html>',
+                200,
+                "text/html",
+            )
+        elif self.path == "/javascript":
+            body, status, content_type = JAVASCRIPT_PAGE, 200, "text/html"
+        elif self.path == "/javascript-policy":
+            body, status, content_type = JAVASCRIPT_POLICY_PAGE, 200, "text/html"
+        elif self.path == "/javascript-empty":
+            body, status, content_type = JAVASCRIPT_EMPTY_PAGE, 200, "text/html"
         if self.path == "/robots.txt":
             body, status, content_type = (
                 f"User-agent: *\nDisallow: /disallowed\nAllow: /\nSitemap: http://127.0.0.1:{self.server.server_port}/sitemap.xml\n".encode(),
@@ -126,6 +162,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
             "/failures",
             "/scope",
             "/scope/inside",
+            "/scope/javascript-resource",
+            "/javascript",
+            "/javascript-policy",
+            "/javascript-empty",
             "/alias?edition=one",
         } and not self.path.startswith("/variant?"):
             body, status, content_type = PAGE, 200, "text/html; charset=utf-8"
@@ -307,6 +347,94 @@ class CaptureCliTests(unittest.TestCase):
             self.assertEqual(sitemap["discovered"], 1)
             snapshot = json.loads((output / "snapshot.json").read_text(encoding="utf-8"))
             self.assertEqual(snapshot["time_limit_seconds"], 10)
+
+    def test_javascript_rendered_content_is_saved_with_source_evidence(self):
+        seed = f"http://127.0.0.1:{self.server.server_port}/javascript"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(seed, output, allow_private=True)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = output / "pages" / "javascript.md"
+            self.assertEqual(
+                page.read_text(encoding="utf-8"),
+                "# Rendered field report\n\nRiver levels are recovering.\n\n"
+                "[Read the river story](/stories/river)\n\n[Image: Rendered river map]\n",
+            )
+            metadata = json.loads(
+                (output / "pages" / "javascript.metadata.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(metadata["source_url"], seed)
+            self.assertEqual(metadata["response_status"], 200)
+            self.assertEqual(metadata["content_hash"], hashlib.sha256(JAVASCRIPT_PAGE).hexdigest())
+            self.assertEqual(metadata["description"], "A report rendered for visitors")
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                next(item for item in report["pages"] if item["url"] == seed)["status"],
+                "captured",
+            )
+            assets = json.loads((output / "assets.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(asset["alt"] == "Rendered river map" for asset in assets))
+
+    def test_javascript_links_obey_robots_boundary_and_page_limits(self):
+        seed = f"http://127.0.0.1:{self.server.server_port}/javascript-policy"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(
+                seed,
+                output,
+                allow_private=True,
+                options=("--max-pages", "1", "--max-seconds", "10"),
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            in_boundary = next(
+                page for page in report["pages"] if page["url"].endswith("/stories/river")
+            )
+            robots_blocked = next(
+                page for page in report["pages"] if page["url"].endswith("/disallowed/page")
+            )
+            outside = next(
+                page for page in report["pages"] if "outside.example" in page["url"]
+            )
+            self.assertEqual(in_boundary["status"], "skipped")
+            self.assertEqual(in_boundary["reason"], "page-count limit reached")
+            self.assertEqual(robots_blocked["status"], "skipped")
+            self.assertIn("robots.txt", robots_blocked["reason"])
+            self.assertEqual(outside["status"], "skipped")
+            self.assertIn("site boundary", outside["reason"])
+
+    def test_javascript_rendering_with_no_readable_result_is_reported_as_failure(self):
+        seed = f"http://127.0.0.1:{self.server.server_port}/javascript-empty"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            result = self.capture_url(seed, output, allow_private=True)
+
+            self.assertNotEqual(result.returncode, 0)
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            failure = next(page for page in report["pages"] if page["url"] == seed)
+            self.assertEqual(failure["status"], "failed")
+            self.assertIn("after JavaScript rendering", failure["reason"])
+
+    def test_javascript_renderer_does_not_fetch_resources_outside_the_boundary(self):
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        seed = f"{base}/scope/javascript-resource"
+        with TemporaryDirectory() as temp_dir:
+            output = Path(temp_dir) / "snapshot"
+            FixtureHandler.requested_paths.clear()
+            result = self.capture_url(
+                seed,
+                output,
+                allow_private=True,
+                options=("--boundary", f"{base}/scope"),
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("/outside-script.js", FixtureHandler.requested_paths)
+            report = json.loads((output / "crawl-report.json").read_text(encoding="utf-8"))
+            failure = next(page for page in report["pages"] if page["url"] == seed)
+            self.assertEqual(failure["status"], "failed")
 
     def test_page_and_link_depth_limits_are_reported(self):
         with TemporaryDirectory() as temp_dir:
