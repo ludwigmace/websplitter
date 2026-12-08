@@ -1,10 +1,11 @@
 import argparse
 import sys
+from pathlib import Path
 
 from .capture import MAX_ASSET_BYTES, CaptureError
 from .crawl import crawl_site
 from .model import OpenCodeModel
-from .proposals import generate_site_proposals
+from .proposals import approve_site_proposals, generate_site_proposals, read_site_proposals
 from .summaries import PROCESSING_NOTICE, generate_page_summaries
 
 
@@ -44,6 +45,15 @@ def build_parser():
         "propose", help="generate evidence-based Site Proposals from Page Summaries"
     )
     propose.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    review = commands.add_parser(
+        "review", help="inspect and edit the human-readable Site Proposal artifact"
+    )
+    review.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    approve = commands.add_parser(
+        "approve", help="approve selected Site Proposals and leave others unapproved"
+    )
+    approve.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    approve.add_argument("proposal_ids", nargs="+", help="IDs of Site Proposals to approve")
     return parser
 
 
@@ -91,5 +101,78 @@ def main(argv=None):
             print(f"Site Proposal generation failed: {error}", file=sys.stderr)
             return 1
         print(f"Site Proposals saved to {path}")
+        return 0
+    if args.command == "review":
+        try:
+            data = read_site_proposals(args.snapshot)
+        except (OSError, TypeError, ValueError) as error:
+            print(f"Site Proposal review failed: {error}", file=sys.stderr)
+            return 1
+        artifact = Path(args.snapshot) / "site-proposals.json"
+        print(f"Site Proposal review: {artifact}")
+        print("Edit this human-readable JSON artifact directly; approve selected IDs when ready.")
+        for proposal in data["proposals"]:
+            approval = proposal.get("approval")
+            status = (
+                approval.get("status", "unapproved")
+                if isinstance(approval, dict)
+                else "unapproved"
+            )
+            print(
+                f"{proposal.get('id', '(missing id)')} — "
+                f"{proposal.get('name', '(unnamed)')} [{status}]"
+            )
+            lens = proposal.get("organizing_lens")
+            if isinstance(lens, dict):
+                print(
+                    f"  Organizing lens: {lens.get('kind', '(unspecified)')} — "
+                    f"{lens.get('description', '(no description)')}"
+                )
+            for field in ("purpose", "audience", "rationale", "tradeoffs"):
+                claim = proposal.get(field)
+                if isinstance(claim, dict) and isinstance(claim.get("text"), str):
+                    print(f"  {field.title()}: {claim['text']}")
+            pages = proposal.get("pages")
+            if isinstance(pages, list):
+                members = [
+                    page.get("clean_page") for page in pages if isinstance(page, dict)
+                ]
+                member_paths = ", ".join(
+                    path for path in members if isinstance(path, str)
+                )
+                print(f"  Pages: {member_paths}")
+            navigation = proposal.get("navigation")
+            if isinstance(navigation, list):
+                for section in navigation:
+                    if not isinstance(section, dict):
+                        continue
+                    destinations = section.get("pages")
+                    paths = (
+                        ", ".join(path for path in destinations if isinstance(path, str))
+                        if isinstance(destinations, list)
+                        else ""
+                    )
+                    print(f"  Navigation: {section.get('label', '(unnamed)')} → {paths}")
+        issues = data.get("issues")
+        if isinstance(issues, list) and issues:
+            print("Inspection notes:")
+            for issue in issues:
+                print(f"  - {issue}")
+        unplaced = data.get("unplaced_pages")
+        if isinstance(unplaced, list) and unplaced:
+            print(f"Unplaced pages: {len(unplaced)} (see {artifact})")
+        return 0
+    if args.command == "approve":
+        try:
+            artifact = approve_site_proposals(args.snapshot, args.proposal_ids)
+        except (OSError, TypeError, ValueError) as error:
+            print(f"Site Proposal approval failed: {error}", file=sys.stderr)
+            return 1
+        data = read_site_proposals(args.snapshot)
+        for proposal in data["proposals"]:
+            status = proposal["approval"]["status"]
+            label = "Approved" if status == "approved" else "Unapproved"
+            print(f"{label} Site Proposal: {proposal['id']}")
+        print(f"Approval decisions saved to {artifact}")
         return 0
     return 2

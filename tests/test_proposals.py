@@ -4,7 +4,11 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from websplitter.proposals import generate_site_proposals
+from websplitter.proposals import (
+    approve_site_proposals,
+    generate_site_proposals,
+    require_approved_site_proposal,
+)
 
 
 class SiteProposalTests(unittest.TestCase):
@@ -119,6 +123,7 @@ class SiteProposalTests(unittest.TestCase):
         self.assertEqual(saved["schema_version"], 1)
         self.assertEqual(saved["processing"]["provider"], "configured test provider")
         proposal = saved["proposals"][0]
+        self.assertEqual(proposal["approval"], {"status": "unapproved"})
         self.assertEqual(proposal["organizing_lens"]["kind"], "topic")
         self.assertEqual(proposal["purpose"]["text"], "Help readers restore wetlands.")
         self.assertEqual(proposal["audience"]["text"], "Readers interested in wetland restoration.")
@@ -134,6 +139,32 @@ class SiteProposalTests(unittest.TestCase):
         self.assertEqual(saved["unplaced_pages"], [])
         self.assertIn("Page Summaries", prompts[0])
         self.assertIn("Protect wetland habitats.", prompts[0])
+
+    def test_only_approved_proposals_are_available_to_content_skill_generation(self):
+        artifact = self.snapshot / "site-proposals.json"
+        artifact.write_text(
+            json.dumps(
+                {
+                    "proposals": [
+                        {"id": "habitat", "name": "Habitat restoration"},
+                        {"id": "streams", "name": "Stream access"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(ValueError, "unapproved.*before Content Skill generation"):
+            require_approved_site_proposal(self.snapshot, "habitat")
+
+        approve_site_proposals(self.snapshot, ["streams"])
+
+        with self.assertRaisesRegex(ValueError, "unapproved.*before Content Skill generation"):
+            require_approved_site_proposal(self.snapshot, "habitat")
+        self.assertEqual(
+            require_approved_site_proposal(self.snapshot, "streams")["name"],
+            "Stream access",
+        )
 
     def test_unsupported_source_evidence_rejects_proposal_and_accounts_for_its_page(self):
         response = self.valid_proposal()
