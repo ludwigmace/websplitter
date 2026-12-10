@@ -9,6 +9,8 @@ from .summaries import PROCESSING_NOTICE, page_evidence_context
 
 _LENSES = {"topic", "audience", "task", "journey", "other"}
 MAX_PROMPT_CHARACTERS = 20_000
+MAX_INTERMEDIATE_SUMMARY_CHARACTERS = 1_000
+MAX_INTERMEDIATE_CITATIONS = 8
 
 
 def _extract_json(response: str) -> dict[str, Any]:
@@ -189,6 +191,183 @@ def _prompt(pages: list[dict[str, Any]], max_subsites: int = 6) -> str:
     )
 
 
+def _map_prompt(pages: list[dict[str, Any]]) -> str:
+    catalog = [
+        {
+            key: page[key]
+            for key in ("clean_page", "source_url", "summary", "observations", "issues")
+            if key in page
+        }
+        for page in pages
+    ]
+    return (
+        "Map these Page Summary pages into one concise, evidence-based topic summary. Preserve "
+        "every input Clean Page path exactly once in clean_pages. Do not invent claims or "
+        "citations. Return JSON with shape "
+        '{"clean_pages":["pages/page.md"],"summary":"concise summary",'
+        '"citations":[citation]}. Citations must use the original Clean Page path, supported '
+        "Page Summary fields, and their listed source evidence. Include at most "
+        f"{MAX_INTERMEDIATE_CITATIONS} representative citations.\n\nPage Summary batch:\n"
+        f"{json.dumps(catalog, ensure_ascii=False)}"
+    )
+
+
+def _reduce_prompt(groups: list[dict[str, Any]]) -> str:
+    return (
+        "Reduce these mapped Page Summary groups to concise, evidence-based topic summaries. "
+        "Preserve every represented Clean Page path exactly once across the output. Do not "
+        "invent claims or citations; retain only supported representative citations from the "
+        "input. Return JSON with shape "
+        '{"clean_pages":["pages/page.md"],"summary":"concise summary",'
+        '"citations":[citation]}. Include at most '
+        f"{MAX_INTERMEDIATE_CITATIONS} representative citations.\n\n"
+        "Mapped Page Summary groups:\n"
+        f"{json.dumps(groups, ensure_ascii=False)}"
+    )
+
+
+def _mapped_discovery_prompt(groups: list[dict[str, Any]], max_subsites: int) -> str:
+    return (
+        "Discover one coordinated set of Proposed Subsite concepts from these bounded, "
+        "evidence-based Page Summary map/reduce summaries. Do not generate competing alternative "
+        "sets. Do not invent topics, audiences, tasks, or facts. Return no more than "
+        f"{max_subsites} concepts; this is a ceiling and fewer are acceptable. Each concept "
+        "must contain id, name, organizing_lens, purpose, audience, rationale, and tradeoffs. "
+        "The organizing_lens kind must be topic, audience, task, journey, or other. Every claim "
+        "must cite supported original Page Summary fields and source evidence included in the "
+        "summaries. Use only Clean Page paths listed in the summaries. Do not assign pages or "
+        "write navigation. Return one JSON object with shape "
+        '{"subsites":[{"id":"stable-id","name":"name",'
+        '"organizing_lens":{"kind":"topic","description":"lens","citations":[citation]},'
+        '"purpose":claim,"audience":claim,"rationale":claim,"tradeoffs":claim}]}. A citation '
+        'has {"clean_page":"pages/page.md","page_summary_fields":["summary",'
+        '"observations.topic"],"source_evidence":["page:https://example.test/#L1"]}.\n\n'
+        "Reduced Page Summary groups:\n"
+        f"{json.dumps(groups, ensure_ascii=False)}"
+    )
+
+
+def _validated_summary_group(
+    raw: Any,
+    expected_paths: set[str],
+    evidence: dict[str, dict[str, set[str]]],
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise TypeError("response is not an object")
+    clean_pages = raw.get("clean_pages")
+    summary = raw.get("summary")
+    raw_citations = raw.get("citations", [])
+    if (
+        not isinstance(clean_pages, list)
+        or any(not isinstance(path, str) for path in clean_pages)
+        or len(clean_pages) != len(set(clean_pages))
+        or set(clean_pages) != expected_paths
+        or not isinstance(summary, str)
+        or not summary.strip()
+        or len(summary) > MAX_INTERMEDIATE_SUMMARY_CHARACTERS
+        or not isinstance(raw_citations, list)
+        or len(raw_citations) > MAX_INTERMEDIATE_CITATIONS
+    ):
+        raise ValueError(
+            "response omitted Clean Page paths or exceeded the summary limits "
+            f"(paths={len(clean_pages) if isinstance(clean_pages, list) else 'invalid'}, "
+            f"expected={len(expected_paths)}, "
+            f"summary={len(summary) if isinstance(summary, str) else 'invalid'}, "
+            f"citations={len(raw_citations) if isinstance(raw_citations, list) else 'invalid'})"
+        )
+    citations = _citation_list(raw_citations, evidence) if raw_citations else []
+    if citations is None or any(item["clean_page"] not in expected_paths for item in citations):
+        raise ValueError("response contained unsupported or unrelated citations")
+    return {
+        "clean_pages": clean_pages,
+        "summary": summary.strip(),
+        "citations": citations,
+    }
+
+
+def _discover_from_oversized_catalog(
+    pages: list[dict[str, Any]],
+    max_subsites: int,
+    model: Callable[[str], str],
+    evidence: dict[str, dict[str, set[str]]],
+) -> dict[str, Any]:
+    page_batches = _bounded_batches(pages, _map_prompt)
+    groups = []
+    for batch in page_batches:
+        try:
+            mapped = _extract_json(model(_map_prompt(batch)))
+            groups.append(
+                _validated_summary_group(
+                    mapped,
+                    {page["clean_page"] for page in batch},
+                    evidence,
+                )
+            )
+        except (
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            OSError,
+            RuntimeError,
+            TimeoutError,
+        ) as error:
+            raise ValueError(f"Proposed Subsite discovery map failed: {error}") from error
+
+    expected_paths = {page["clean_page"] for page in pages}
+    if {path for group in groups for path in group["clean_pages"]} != expected_paths or sum(
+        len(group["clean_pages"]) for group in groups
+    ) != len(expected_paths):
+        raise ValueError("Proposed Subsite discovery map failed: Clean Page accounting changed")
+
+    while len(_mapped_discovery_prompt(groups, max_subsites)) > MAX_PROMPT_CHARACTERS:
+        previous_size = len(json.dumps(groups, ensure_ascii=False))
+        reduced = []
+        for batch in _bounded_batches(
+            groups, _reduce_prompt, item_label="mapped Page Summary group"
+        ):
+            batch_paths = {path for group in batch for path in group["clean_pages"]}
+            try:
+                response = _extract_json(model(_reduce_prompt(batch)))
+                reduced.append(_validated_summary_group(response, batch_paths, evidence))
+            except (
+                json.JSONDecodeError,
+                TypeError,
+                ValueError,
+                OSError,
+                RuntimeError,
+                TimeoutError,
+            ) as error:
+                raise ValueError(f"Proposed Subsite discovery reduction failed: {error}") from error
+        if {path for group in reduced for path in group["clean_pages"]} != expected_paths or sum(
+            len(group["clean_pages"]) for group in reduced
+        ) != len(expected_paths):
+            raise ValueError(
+                "Proposed Subsite discovery reduction failed: Clean Page accounting changed"
+            )
+        if (
+            len(reduced) >= len(groups)
+            and len(json.dumps(reduced, ensure_ascii=False)) >= previous_size
+        ):
+            raise ValueError(
+                "Proposed Subsite discovery could not be reduced within the "
+                "20,000-character prompt budget"
+            )
+        groups = reduced
+
+    prompt = _mapped_discovery_prompt(groups, max_subsites)
+    try:
+        return _extract_json(model(prompt))
+    except (
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        TimeoutError,
+    ) as error:
+        raise ValueError(f"Proposed Subsite discovery failed: {error}") from error
+
+
 def _validated_concept(raw: Any, pages: dict[str, dict[str, set[str]]]) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -226,9 +405,7 @@ def _validated_concept(raw: Any, pages: dict[str, dict[str, set[str]]]) -> dict[
     }
 
 
-def _assignment_prompt(
-    concepts: list[dict[str, Any]], pages: list[dict[str, Any]]
-) -> str:
+def _assignment_prompt(concepts: list[dict[str, Any]], pages: list[dict[str, Any]]) -> str:
     concept_catalog = [
         {
             "id": concept["id"],
@@ -269,6 +446,8 @@ def _assignment_prompt(
 def _bounded_batches(
     pages: list[dict[str, Any]],
     prompt: Callable[[list[dict[str, Any]]], str],
+    *,
+    item_label: str = "Clean Page",
 ) -> list[list[dict[str, Any]]]:
     batches: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
@@ -279,14 +458,14 @@ def _bounded_batches(
             continue
         if not current:
             raise ValueError(
-                "A single Clean Page cannot fit in the 20,000-character prompt budget; "
+                f"A single {item_label} cannot fit in the 20,000-character prompt budget; "
                 "shorten its Page Summary and try again"
             )
         batches.append(current)
         current = [page]
         if len(prompt(current)) > MAX_PROMPT_CHARACTERS:
             raise ValueError(
-                "A single Clean Page cannot fit in the 20,000-character prompt budget; "
+                f"A single {item_label} cannot fit in the 20,000-character prompt budget; "
                 "shorten its Page Summary and try again"
             )
     if current:
@@ -317,7 +496,10 @@ def _parse_assignment_batch(
             not isinstance(clean_page, str)
             or clean_page not in expected
             or clean_page in seen
-            or (subsite_id is not None and (not isinstance(subsite_id, str) or subsite_id not in concept_ids))
+            or (
+                subsite_id is not None
+                and (not isinstance(subsite_id, str) or subsite_id not in concept_ids)
+            )
             or reason is None
             or citations is None
             or (overlap is not None and (not isinstance(overlap, str) or not overlap.strip()))
@@ -459,11 +641,7 @@ def generate_site_proposals(
     max_subsites: int = 6,
 ) -> Path:
     """Generate one evidence-checked coordinated set of Proposed Subsites."""
-    if (
-        not isinstance(max_subsites, int)
-        or isinstance(max_subsites, bool)
-        or max_subsites <= 0
-    ):
+    if not isinstance(max_subsites, int) or isinstance(max_subsites, bool) or max_subsites <= 0:
         raise ValueError("max_subsites must be a positive integer")
     snapshot = Path(snapshot_path)
     if not (snapshot / "snapshot.json").is_file() or not (snapshot / "pages").is_dir():
@@ -476,16 +654,26 @@ def generate_site_proposals(
         raise ValueError("Page Summaries are stale; regenerate them with summarize")
     summary_pages, source_evidence = _read_summaries(snapshot)
     discovery_prompt = _prompt(summary_pages, max_subsites)
-    if len(discovery_prompt) > MAX_PROMPT_CHARACTERS:
-        raise ValueError(
-            "Page Summary discovery catalog exceeds the 20,000-character prompt budget; "
-            "reduce the Crawl Snapshot or its Page Summaries and try again"
-        )
     issues: list[str] = []
-    try:
-        discovery = _extract_json(model(discovery_prompt))
-    except (json.JSONDecodeError, TypeError, ValueError, OSError, RuntimeError, TimeoutError) as error:
-        raise ValueError(f"Proposed Subsite discovery failed: {error}") from error
+    if len(discovery_prompt) > MAX_PROMPT_CHARACTERS:
+        discovery = _discover_from_oversized_catalog(
+            summary_pages,
+            max_subsites,
+            model,
+            source_evidence,
+        )
+    else:
+        try:
+            discovery = _extract_json(model(discovery_prompt))
+        except (
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            OSError,
+            RuntimeError,
+            TimeoutError,
+        ) as error:
+            raise ValueError(f"Proposed Subsite discovery failed: {error}") from error
     raw_concepts = discovery.get("subsites")
     if not isinstance(raw_concepts, list):
         raise TypeError("Proposed Subsite discovery failed: response has no subsites list")
@@ -578,9 +766,7 @@ def generate_site_proposals(
     for concept in concepts:
         proposal = {**concept, "pages": [], "navigation": []}
         assigned = [
-            assignment
-            for assignment in assignments
-            if assignment["subsite_id"] == concept["id"]
+            assignment for assignment in assignments if assignment["subsite_id"] == concept["id"]
         ]
         proposal["pages"] = [
             {
@@ -724,9 +910,7 @@ def approve_site_proposals(snapshot_path: str | Path, proposal_ids: list[str]) -
     return artifact
 
 
-def require_approved_site_proposal(
-    snapshot_path: str | Path, proposal_id: str
-) -> dict[str, Any]:
+def require_approved_site_proposal(snapshot_path: str | Path, proposal_id: str) -> dict[str, Any]:
     """Return one approved proposal or refuse access before downstream generation."""
     data = read_site_proposals(snapshot_path)
     if data["artifact_status"] == "stale":

@@ -174,9 +174,11 @@ class SiteProposalTests(unittest.TestCase):
                         }
                     )
                 return json.dumps({"assignments": assignments})
-            concept = json.loads(prompt.split("\n\nProposed Subsite:\n", 1)[1].split(
-                "\n\nAssigned Page Summary batch:\n", 1
-            )[0])
+            concept = json.loads(
+                prompt.split("\n\nProposed Subsite:\n", 1)[1].split(
+                    "\n\nAssigned Page Summary batch:\n", 1
+                )[0]
+            )
             batch = json.loads(prompt.split("\n\nAssigned Page Summary batch:\n", 1)[1])
             original = next(
                 proposal for proposal in proposals if proposal.get("id") == concept.get("id")
@@ -420,6 +422,164 @@ class SiteProposalTests(unittest.TestCase):
             {self.clean_page, extra_path},
         )
 
+    def test_oversized_discovery_maps_and_reduces_with_traceable_bounded_prompts(self):
+        summaries_path = self.snapshot / "page-summaries.json"
+        summaries = json.loads(summaries_path.read_text(encoding="utf-8"))
+        summaries["pages"] = []
+        (self.snapshot / self.clean_page).unlink()
+        (self.snapshot / "pages" / "river.metadata.json").unlink()
+        expected_paths = set()
+        for index in range(240):
+            clean_page = f"pages/topic-{index}.md"
+            source_url = f"https://example.test/topic-{index}"
+            evidence_id = f"page:{source_url}#L1"
+            expected_paths.add(clean_page)
+            (self.snapshot / clean_page).write_text(f"# Topic {index}\n", encoding="utf-8")
+            (self.snapshot / f"pages/topic-{index}.metadata.json").write_text(
+                json.dumps({"source_url": source_url}), encoding="utf-8"
+            )
+            summaries["pages"].append(
+                {
+                    "clean_page": clean_page,
+                    "source_url": source_url,
+                    "summary": {
+                        "text": f"Evidence about topic {index}. " + ("x" * 1_500),
+                        "evidence": [evidence_id],
+                    },
+                    "observations": {},
+                    "issues": [],
+                }
+            )
+        summaries_path.write_text(json.dumps(summaries), encoding="utf-8")
+        prompts = []
+
+        def citations_for(pages):
+            return [
+                {
+                    "clean_page": page["clean_page"],
+                    "page_summary_fields": ["summary"],
+                    "source_evidence": page["summary"]["evidence"],
+                }
+                for page in pages
+            ]
+
+        def model(prompt):
+            prompts.append(prompt)
+            self.assertLessEqual(len(prompt), 20_000)
+            if prompt.startswith("Map these Page Summary pages"):
+                pages = json.loads(prompt.split("\n\nPage Summary batch:\n", 1)[1])
+                return json.dumps(
+                    {
+                        "clean_pages": [page["clean_page"] for page in pages],
+                        "summary": "The pages cover evidence-backed topics. " + ("x" * 900),
+                        "citations": citations_for(pages[:1]),
+                    }
+                )
+            if prompt.startswith("Reduce these mapped Page Summary groups"):
+                groups = json.loads(prompt.split("\n\nMapped Page Summary groups:\n", 1)[1])
+                return json.dumps(
+                    {
+                        "clean_pages": [
+                            clean_page for group in groups for clean_page in group["clean_pages"]
+                        ],
+                        "summary": "The pages cover evidence-backed topics.",
+                        "citations": [
+                            citation for group in groups for citation in group["citations"]
+                        ][:8],
+                    }
+                )
+            if prompt.startswith("Discover one coordinated set"):
+                group_marker = "\n\nReduced Page Summary groups:\n"
+                if group_marker in prompt:
+                    groups = json.loads(prompt.split(group_marker, 1)[1])
+                    citation = groups[0]["citations"][0]
+                else:
+                    self.fail("oversized discovery must use map/reduce")
+                citation = {**citation, "page_summary_fields": ["summary"]}
+                concept = self.valid_proposal()
+                concept["organizing_lens"]["citations"] = [citation]
+                for field in ("purpose", "audience", "rationale", "tradeoffs"):
+                    concept[field]["citations"] = [citation]
+                return json.dumps(
+                    {
+                        "subsites": [
+                            {
+                                key: concept[key]
+                                for key in (
+                                    "id",
+                                    "name",
+                                    "organizing_lens",
+                                    "purpose",
+                                    "audience",
+                                    "rationale",
+                                    "tradeoffs",
+                                )
+                            }
+                        ]
+                    }
+                )
+            if prompt.startswith("Assign every submitted"):
+                batch = json.loads(prompt.split("\n\nPage Summary batch:\n", 1)[1])
+                return json.dumps(
+                    {
+                        "assignments": [
+                            {
+                                "clean_page": page["clean_page"],
+                                "subsite_id": "habitat",
+                                "reason": {
+                                    "text": "Grouped by its source-backed topic.",
+                                    "citations": citations_for([page]),
+                                },
+                                "overlap_explanation": None,
+                                "citations": citations_for([page]),
+                            }
+                            for page in batch
+                        ]
+                    }
+                )
+            batch = json.loads(prompt.split("\n\nAssigned Page Summary batch:\n", 1)[1])
+            citation = citations_for(batch[:1])
+            return json.dumps(
+                {
+                    "navigation": [
+                        {
+                            "label": "Topics",
+                            "pages": [page["clean_page"] for page in batch],
+                            "rationale": {
+                                "text": "These pages provide topic guidance.",
+                                "citations": citation,
+                            },
+                        }
+                    ]
+                }
+            )
+
+        result = generate_site_proposals(self.snapshot, model, provider="test")
+        artifact = json.loads(result.read_text(encoding="utf-8"))
+
+        self.assertTrue(
+            any(prompt.startswith("Map these Page Summary pages") for prompt in prompts)
+        )
+        self.assertTrue(
+            any(prompt.startswith("Reduce these mapped Page Summary groups") for prompt in prompts)
+        )
+        proposal = artifact["proposals"][0]
+        self.assertEqual({page["clean_page"] for page in proposal["pages"]}, expected_paths)
+        self.assertEqual(
+            {path for section in proposal["navigation"] for path in section["pages"]},
+            expected_paths,
+        )
+        self.assertEqual(artifact["unplaced_pages"], [])
+        artifact_before_failure = result.read_bytes()
+
+        def invalid_map(prompt):
+            self.assertLessEqual(len(prompt), 20_000)
+            return json.dumps({"clean_pages": [], "summary": "No paths retained.", "citations": []})
+
+        with self.assertRaisesRegex(ValueError, "discovery map failed"):
+            generate_site_proposals(self.snapshot, invalid_map, provider="test")
+        self.assertEqual(result.read_bytes(), artifact_before_failure)
+
     def test_unrecoverable_navigation_failure_preserves_existing_artifact(self):
         extra_path = "pages/unclassified.md"
         (self.snapshot / extra_path).write_text("# Unclassified\n", encoding="utf-8")
@@ -480,7 +640,7 @@ class SiteProposalTests(unittest.TestCase):
         summaries_path.write_text(json.dumps(summaries), encoding="utf-8")
         model_calls = []
 
-        with self.assertRaisesRegex(ValueError, "discovery catalog exceeds.*20,000"):
+        with self.assertRaisesRegex(ValueError, "single Clean Page cannot fit.*20,000"):
             generate_site_proposals(
                 self.snapshot,
                 lambda prompt: model_calls.append(prompt) or "{}",
