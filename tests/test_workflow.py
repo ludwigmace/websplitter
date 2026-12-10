@@ -378,56 +378,119 @@ class WorkflowAcceptanceTests(unittest.TestCase):
                 )
 
             def proposal_model(prompt):
-                data = _json_after(prompt, "Page Summaries:\n")
-                members = []
-                citations = []
-                for page in data:
-                    summary_evidence = page["summary"]["evidence"]
-                    topic_evidence = page["observations"]["topic"]["evidence"]
-                    citation = {
-                        "clean_page": page["clean_page"],
-                        "page_summary_fields": ["summary", "observations.topic"],
-                        "source_evidence": list(dict.fromkeys(summary_evidence + topic_evidence)),
-                    }
-                    citations.append(citation)
-                    members.append(
+                if prompt.startswith("Discover one coordinated set"):
+                    data = _json_after(prompt, "Page Summary catalog:\n")
+                    citations = [
                         {
                             "clean_page": page["clean_page"],
-                            "reason": "The page documents wetland field work.",
-                            "overlap_explanation": None,
-                            "citations": [citation],
+                            "page_summary_fields": ["summary", "observations.topic"],
+                            "source_evidence": list(
+                                dict.fromkeys(
+                                    page["summary"]["evidence"]
+                                    + page["observations"]["topic"]["evidence"]
+                                )
+                            ),
+                        }
+                        for page in data
+                    ]
+                    claim = {
+                        "text": "Group source pages about wetland habitat.",
+                        "citations": citations,
+                    }
+                    return json.dumps(
+                        {
+                            "subsites": [
+                                {
+                                    "id": "wetland-guidance",
+                                    "name": "Wetland Guidance",
+                                    "organizing_lens": {
+                                        "kind": "topic",
+                                        "description": "Wetland habitat guidance",
+                                        "citations": citations,
+                                    },
+                                    "purpose": claim,
+                                    "audience": claim,
+                                    "rationale": claim,
+                                    "tradeoffs": claim,
+                                }
+                            ]
                         }
                     )
-                claim = {
-                    "text": "Group source pages about wetland habitat.",
-                    "citations": citations,
-                }
+                if prompt.startswith("Assign every submitted"):
+                    data = _json_after(prompt, "Page Summary batch:\n")
+                    return json.dumps(
+                        {
+                            "assignments": [
+                                {
+                                    "clean_page": page["clean_page"],
+                                    "subsite_id": "wetland-guidance",
+                                    "reason": {
+                                        "text": "The page documents wetland field work.",
+                                        "citations": [
+                                            {
+                                                "clean_page": page["clean_page"],
+                                                "page_summary_fields": [
+                                                    "summary",
+                                                    "observations.topic",
+                                                ],
+                                                "source_evidence": list(
+                                                    dict.fromkeys(
+                                                        page["summary"]["evidence"]
+                                                        + page["observations"]["topic"][
+                                                            "evidence"
+                                                        ]
+                                                    )
+                                                ),
+                                            }
+                                        ],
+                                    },
+                                    "overlap_explanation": None,
+                                    "citations": [
+                                        {
+                                            "clean_page": page["clean_page"],
+                                            "page_summary_fields": [
+                                                "summary",
+                                                "observations.topic",
+                                            ],
+                                            "source_evidence": list(
+                                                dict.fromkeys(
+                                                    page["summary"]["evidence"]
+                                                    + page["observations"]["topic"]["evidence"]
+                                                )
+                                            ),
+                                        }
+                                    ],
+                                }
+                                for page in data
+                            ]
+                        }
+                    )
+                data = _json_after(prompt, "Assigned Page Summary batch:\n")
+                citations = [
+                    {
+                        "clean_page": page["clean_page"],
+                        "page_summary_fields": ["summary", "observations.topic"],
+                        "source_evidence": list(
+                            dict.fromkeys(
+                                page["summary"]["evidence"]
+                                + page["observations"]["topic"]["evidence"]
+                            )
+                        ),
+                    }
+                    for page in data
+                ]
                 return json.dumps(
                     {
-                        "proposals": [
+                        "navigation": [
                             {
-                                "id": "wetland-guidance",
-                                "name": "Wetland Guidance",
-                                "organizing_lens": {
-                                    "kind": "topic",
-                                    "description": "Wetland habitat guidance",
+                                "label": "Field notes",
+                                "pages": [page["clean_page"] for page in data],
+                                "rationale": {
+                                    "text": "Start with the field notes.",
                                     "citations": citations,
                                 },
-                                "purpose": claim,
-                                "audience": claim,
-                                "rationale": claim,
-                                "tradeoffs": claim,
-                                "pages": members,
-                                "navigation": [
-                                    {
-                                        "label": "Field notes",
-                                        "pages": [member["clean_page"] for member in members],
-                                        "rationale": claim,
-                                    }
-                                ],
                             }
-                        ],
-                        "unplaced_pages": [],
+                        ]
                     }
                 )
 

@@ -46,8 +46,8 @@ class ProposalCliTests(unittest.TestCase):
             output = io.StringIO()
             events = []
 
-            def generate(_snapshot, model, *, provider):
-                events.append(("generate", provider, callable(model)))
+            def generate(_snapshot, model, *, provider, max_subsites):
+                events.append(("generate", provider, callable(model), max_subsites))
                 return destination
 
             with (
@@ -62,9 +62,29 @@ class ProposalCliTests(unittest.TestCase):
         self.assertIn("not guaranteed to be local-only", output.getvalue())
         self.assertEqual(
             events,
-            [("generate", "OpenCode configured model provider", True)],
+            [("generate", "OpenCode configured model provider", True, 6)],
         )
         self.assertIn(str(destination), output.getvalue())
+
+    def test_propose_accepts_and_forwards_a_maximum_subsite_count(self):
+        with TemporaryDirectory() as temp_dir:
+            snapshot = Path(temp_dir) / "snapshot"
+            destination = snapshot / "site-proposals.json"
+            events = []
+
+            def generate(_snapshot, model, *, provider, max_subsites):
+                events.append((provider, callable(model), max_subsites))
+                return destination
+
+            with (
+                patch("websplitter.cli.OpenCodeModel", return_value=lambda _prompt: "{}"),
+                patch("websplitter.cli.generate_site_proposals", side_effect=generate),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = main(["propose", str(snapshot), "--max-subsites", "4"])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(events, [("OpenCode configured model provider", True, 4)])
 
     def test_approve_selects_proposals_and_leaves_other_proposals_unapproved(self):
         with TemporaryDirectory() as temp_dir:

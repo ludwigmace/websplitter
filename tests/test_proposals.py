@@ -108,13 +108,96 @@ class SiteProposalTests(unittest.TestCase):
             ],
         }
 
+    def staged_model(self, legacy_result):
+        """Adapt readable fixture artifacts to the three public generation prompts."""
+        proposals = legacy_result.get("proposals", [])
+
+        def citation_for(page):
+            page_id = page["clean_page"]
+            return {
+                "clean_page": page_id,
+                "page_summary_fields": ["summary"],
+                "source_evidence": page.get("summary", {}).get("evidence", [])[:1],
+            }
+
+        def model(prompt):
+            if prompt.startswith("Discover one coordinated set"):
+                return json.dumps(
+                    {
+                        "subsites": [
+                            {
+                                key: proposal[key]
+                                for key in (
+                                    "id",
+                                    "name",
+                                    "organizing_lens",
+                                    "purpose",
+                                    "audience",
+                                    "rationale",
+                                    "tradeoffs",
+                                )
+                                if key in proposal
+                            }
+                            for proposal in proposals
+                        ]
+                    }
+                )
+            if prompt.startswith("Assign every submitted"):
+                batch = json.loads(prompt.split("\n\nPage Summary batch:\n", 1)[1])
+                assignments = []
+                for page in batch:
+                    membership_match = next(
+                        (
+                            (proposal, membership)
+                            for proposal in proposals
+                            for membership in proposal.get("pages", [])
+                            if membership.get("clean_page") == page["clean_page"]
+                        ),
+                        None,
+                    )
+                    if membership_match:
+                        proposal, membership = membership_match
+                        citations = membership.get("citations", [])
+                        reason = membership.get("reason", "Assigned using Page Summary evidence.")
+                        subsite_id = proposal.get("id")
+                    else:
+                        citations = [citation_for(page)]
+                        reason = "No source-supported Subsite assignment was generated."
+                        subsite_id = None
+                    assignments.append(
+                        {
+                            "clean_page": page["clean_page"],
+                            "subsite_id": subsite_id,
+                            "reason": {"text": reason, "citations": citations},
+                            "overlap_explanation": None,
+                            "citations": citations,
+                        }
+                    )
+                return json.dumps({"assignments": assignments})
+            concept = json.loads(prompt.split("\n\nProposed Subsite:\n", 1)[1].split(
+                "\n\nAssigned Page Summary batch:\n", 1
+            )[0])
+            batch = json.loads(prompt.split("\n\nAssigned Page Summary batch:\n", 1)[1])
+            original = next(
+                proposal for proposal in proposals if proposal.get("id") == concept.get("id")
+            )
+            page_ids = {page["clean_page"] for page in batch}
+            sections = []
+            for section in original.get("navigation", []):
+                destinations = [path for path in section.get("pages", []) if path in page_ids]
+                if destinations:
+                    sections.append({**section, "pages": destinations})
+            return json.dumps({"navigation": sections})
+
+        return model
+
     def test_generates_a_reviewable_proposal_with_page_and_source_provenance(self):
         response = {"proposals": [self.valid_proposal()], "unplaced_pages": []}
         prompts = []
 
         def model(prompt):
             prompts.append(prompt)
-            return json.dumps(response)
+            return self.staged_model(response)(prompt)
 
         result = generate_site_proposals(self.snapshot, model, provider="configured test provider")
 
@@ -137,8 +220,275 @@ class SiteProposalTests(unittest.TestCase):
         for field in ("organizing_lens", "purpose", "audience", "rationale", "tradeoffs"):
             self.assertTrue(proposal[field]["citations"])
         self.assertEqual(saved["unplaced_pages"], [])
-        self.assertIn("Page Summaries", prompts[0])
-        self.assertIn("Protect wetland habitats.", prompts[0])
+        self.assertIn("Page Summary catalog", prompts[0])
+        self.assertIn("Guidance on restoring wetland habitat.", prompts[0])
+        self.assertIn("no more than 6 concepts", prompts[0])
+
+    def test_discovery_prompt_uses_the_configured_subsite_ceiling(self):
+        prompts = []
+
+        def model(prompt):
+            prompts.append(prompt)
+            return json.dumps({"subsites": []})
+
+        generate_site_proposals(
+            self.snapshot,
+            model,
+            provider="configured test provider",
+            max_subsites=4,
+        )
+
+        self.assertIn("no more than 4 concepts", prompts[0])
+
+    def test_assignment_and_navigation_retries_stay_within_prompt_budget(self):
+        source = self.valid_proposal()
+        concept = {
+            key: source[key]
+            for key in (
+                "id",
+                "name",
+                "organizing_lens",
+                "purpose",
+                "audience",
+                "rationale",
+                "tradeoffs",
+            )
+        }
+        prompts = []
+        assignment_attempts = 0
+        navigation_attempts = 0
+
+        def model(prompt):
+            nonlocal assignment_attempts, navigation_attempts
+            prompts.append(prompt)
+            if prompt.startswith("Discover one coordinated set"):
+                return json.dumps({"subsites": [concept]})
+            if prompt.startswith("Assign every submitted"):
+                assignment_attempts += 1
+                if assignment_attempts < 3:
+                    return json.dumps({"assignments": []})
+                membership = source["pages"][0]
+                return json.dumps(
+                    {
+                        "assignments": [
+                            {
+                                "clean_page": self.clean_page,
+                                "subsite_id": "habitat",
+                                "reason": {
+                                    "text": membership["reason"],
+                                    "citations": membership["citations"],
+                                },
+                                "overlap_explanation": None,
+                                "citations": membership["citations"],
+                            }
+                        ]
+                    }
+                )
+            navigation_attempts += 1
+            if navigation_attempts == 1:
+                return json.dumps({"navigation": []})
+            return json.dumps({"navigation": source["navigation"]})
+
+        result = generate_site_proposals(self.snapshot, model, provider="test")
+        artifact = json.loads(result.read_text(encoding="utf-8"))
+
+        self.assertEqual(assignment_attempts, 3)
+        self.assertEqual(navigation_attempts, 2)
+        self.assertTrue(all(len(prompt) <= 20_000 for prompt in prompts))
+        self.assertEqual(artifact["proposals"][0]["navigation"][0]["pages"], [self.clean_page])
+
+    def test_assignment_batch_is_left_unplaced_after_two_retries(self):
+        source = self.valid_proposal()
+        concept = {
+            key: source[key]
+            for key in (
+                "id",
+                "name",
+                "organizing_lens",
+                "purpose",
+                "audience",
+                "rationale",
+                "tradeoffs",
+            )
+        }
+        calls = []
+
+        def model(prompt):
+            calls.append(prompt)
+            if prompt.startswith("Discover one coordinated set"):
+                return json.dumps({"subsites": [concept]})
+            return json.dumps({"assignments": []})
+
+        result = generate_site_proposals(self.snapshot, model, provider="test")
+        artifact = json.loads(result.read_text(encoding="utf-8"))
+
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(artifact["proposals"], [])
+        self.assertEqual(artifact["unplaced_pages"][0]["clean_page"], self.clean_page)
+        self.assertIn("after two retries", artifact["unplaced_pages"][0]["reason"]["text"])
+
+    def test_large_bounded_discovery_catalog_splits_assignment_prompts(self):
+        extra_path = "pages/other.md"
+        extra_url = "https://example.test/other"
+        extra_evidence = f"page:{extra_url}#L1"
+        (self.snapshot / extra_path).write_text("# Other\n", encoding="utf-8")
+        (self.snapshot / "pages" / "other.metadata.json").write_text(
+            json.dumps({"source_url": extra_url}), encoding="utf-8"
+        )
+        summaries_path = self.snapshot / "page-summaries.json"
+        summaries = json.loads(summaries_path.read_text(encoding="utf-8"))
+        summaries["pages"][0]["summary"]["text"] = "x" * 8_500
+        extra = json.loads(
+            json.dumps(summaries["pages"][0]).replace(self.evidence_id, extra_evidence)
+        )
+        extra["clean_page"] = extra_path
+        extra["source_url"] = extra_url
+        extra["summary"]["text"] = "y" * 8_500
+        summaries["pages"].append(extra)
+        summaries_path.write_text(json.dumps(summaries), encoding="utf-8")
+
+        source = self.valid_proposal()
+        concepts = []
+        for index in range(6):
+            concept = {
+                key: source[key]
+                for key in (
+                    "id",
+                    "name",
+                    "organizing_lens",
+                    "purpose",
+                    "audience",
+                    "rationale",
+                    "tradeoffs",
+                )
+            }
+            concept["id"] = f"subsite-{index}"
+            concept["name"] = f"Subsite {index} " + "n" * 100
+            concept["organizing_lens"]["description"] = "l" * 300
+            for field in ("purpose", "audience", "rationale", "tradeoffs"):
+                concept[field]["text"] = field + " " + "c" * 300
+            concepts.append(concept)
+        prompts = []
+        assignment_batches = 0
+
+        def model(prompt):
+            nonlocal assignment_batches
+            prompts.append(prompt)
+            if prompt.startswith("Discover one coordinated set"):
+                return json.dumps({"subsites": concepts})
+            if prompt.startswith("Assign every submitted"):
+                assignment_batches += 1
+                pages = json.loads(prompt.split("\n\nPage Summary batch:\n", 1)[1])
+                citation = source["pages"][0]["citations"]
+                return json.dumps(
+                    {
+                        "assignments": [
+                            {
+                                "clean_page": page["clean_page"],
+                                "subsite_id": "subsite-0",
+                                "reason": {
+                                    "text": "Grouped by the shared subject.",
+                                    "citations": citation,
+                                },
+                                "overlap_explanation": None,
+                                "citations": citation,
+                            }
+                            for page in pages
+                        ]
+                    }
+                )
+            pages = json.loads(prompt.split("\n\nAssigned Page Summary batch:\n", 1)[1])
+            return json.dumps(
+                {
+                    "navigation": [
+                        {
+                            "label": "Overview",
+                            "pages": [page["clean_page"] for page in pages],
+                            "rationale": source["navigation"][0]["rationale"],
+                        }
+                    ]
+                }
+            )
+
+        result = generate_site_proposals(self.snapshot, model, provider="test")
+        artifact = json.loads(result.read_text(encoding="utf-8"))
+
+        self.assertEqual(assignment_batches, 2)
+        self.assertTrue(all(len(prompt) <= 20_000 for prompt in prompts))
+        self.assertEqual(
+            {page["clean_page"] for page in artifact["proposals"][0]["pages"]},
+            {self.clean_page, extra_path},
+        )
+
+    def test_unrecoverable_navigation_failure_preserves_existing_artifact(self):
+        extra_path = "pages/unclassified.md"
+        (self.snapshot / extra_path).write_text("# Unclassified\n", encoding="utf-8")
+        artifact = self.snapshot / "site-proposals.json"
+        original_artifact = b'{"reviewed":"keep"}\n'
+        artifact.write_bytes(original_artifact)
+        source = self.valid_proposal()
+        concept = {
+            key: source[key]
+            for key in (
+                "id",
+                "name",
+                "organizing_lens",
+                "purpose",
+                "audience",
+                "rationale",
+                "tradeoffs",
+            )
+        }
+        membership = source["pages"][0]
+
+        def model(prompt):
+            if prompt.startswith("Discover one coordinated set"):
+                return json.dumps({"subsites": [concept]})
+            if prompt.startswith("Assign every submitted"):
+                batch = json.loads(prompt.split("\n\nPage Summary batch:\n", 1)[1])
+                return json.dumps(
+                    {
+                        "assignments": [
+                            {
+                                "clean_page": page["clean_page"],
+                                "subsite_id": "habitat",
+                                "reason": {
+                                    "text": "Grouped in the coordinated set.",
+                                    "citations": membership["citations"],
+                                },
+                                "overlap_explanation": None,
+                                "citations": membership["citations"],
+                            }
+                            for page in batch
+                        ]
+                    }
+                )
+            return json.dumps({"navigation": []})
+
+        with self.assertRaisesRegex(ValueError, "no cited Page Summary evidence"):
+            generate_site_proposals(self.snapshot, model, provider="test")
+
+        self.assertEqual(artifact.read_bytes(), original_artifact)
+
+    def test_oversized_discovery_prompt_fails_without_replacing_existing_artifact(self):
+        artifact = self.snapshot / "site-proposals.json"
+        original_artifact = b'{"previous":"reviewed"}\n'
+        artifact.write_bytes(original_artifact)
+        summaries_path = self.snapshot / "page-summaries.json"
+        summaries = json.loads(summaries_path.read_text(encoding="utf-8"))
+        summaries["pages"][0]["summary"]["text"] = "x" * 25_000
+        summaries_path.write_text(json.dumps(summaries), encoding="utf-8")
+        model_calls = []
+
+        with self.assertRaisesRegex(ValueError, "discovery catalog exceeds.*20,000"):
+            generate_site_proposals(
+                self.snapshot,
+                lambda prompt: model_calls.append(prompt) or "{}",
+                provider="configured test provider",
+            )
+
+        self.assertEqual(model_calls, [])
+        self.assertEqual(artifact.read_bytes(), original_artifact)
 
     def test_only_approved_proposals_are_available_to_content_skill_generation(self):
         artifact = self.snapshot / "site-proposals.json"
@@ -166,7 +516,7 @@ class SiteProposalTests(unittest.TestCase):
             "Stream access",
         )
 
-    def test_unsupported_source_evidence_rejects_proposal_and_accounts_for_its_page(self):
+    def test_unsupported_source_evidence_fails_discovery_without_replacing_artifact(self):
         response = self.valid_proposal()
         unsupported = self.citation(evidence=["page:https://example.test/river#L99"])
         for field in ("organizing_lens", "purpose", "audience", "rationale", "tradeoffs"):
@@ -176,35 +526,24 @@ class SiteProposalTests(unittest.TestCase):
         for section in response["navigation"]:
             section["rationale"]["citations"] = [unsupported]
 
-        result = generate_site_proposals(
-            self.snapshot,
-            lambda _prompt: json.dumps({"proposals": [response], "unplaced_pages": []}),
-            provider="OpenCode",
-        )
+        artifact = self.snapshot / "site-proposals.json"
+        original_artifact = b'{"reviewed":true}\n'
+        artifact.write_bytes(original_artifact)
+        with self.assertRaisesRegex(ValueError, "discovery failed"):
+            generate_site_proposals(
+                self.snapshot, self.staged_model({"proposals": [response]}), provider="OpenCode"
+            )
+        self.assertEqual(artifact.read_bytes(), original_artifact)
 
-        saved = json.loads(result.read_text(encoding="utf-8"))
-        self.assertEqual(saved["proposals"], [])
-        self.assertEqual(saved["unplaced_pages"][0]["clean_page"], self.clean_page)
-        self.assertIn(
-            "No source-supported proposal assignment",
-            saved["unplaced_pages"][0]["reason"]["text"],
-        )
-        self.assertTrue(any("rejected" in issue for issue in saved["issues"]))
-
-    def test_summary_citations_to_missing_source_lines_cannot_support_a_proposal(self):
+    def test_summary_citations_to_missing_source_lines_cannot_support_discovery(self):
         (self.snapshot / self.clean_page).write_text("# Changed source\n", encoding="utf-8")
 
-        result = generate_site_proposals(
-            self.snapshot,
-            lambda _prompt: json.dumps(
-                {"proposals": [self.valid_proposal()], "unplaced_pages": []}
-            ),
-            provider="OpenCode",
-        )
-
-        saved = json.loads(result.read_text(encoding="utf-8"))
-        self.assertEqual(saved["proposals"], [])
-        self.assertEqual(saved["unplaced_pages"][0]["clean_page"], self.clean_page)
+        with self.assertRaisesRegex(ValueError, "discovery failed"):
+            generate_site_proposals(
+                self.snapshot,
+                self.staged_model({"proposals": [self.valid_proposal()]}),
+                provider="OpenCode",
+            )
 
     def test_unknown_page_summary_observations_cannot_be_cited_as_supported_claims(self):
         summaries_path = self.snapshot / "page-summaries.json"
@@ -220,42 +559,34 @@ class SiteProposalTests(unittest.TestCase):
         for section in response["navigation"]:
             section["rationale"]["citations"] = [unsupported]
 
-        result = generate_site_proposals(
-            self.snapshot,
-            lambda _prompt: json.dumps({"proposals": [response], "unplaced_pages": []}),
-            provider="OpenCode",
-        )
+        with self.assertRaisesRegex(ValueError, "discovery failed"):
+            generate_site_proposals(
+                self.snapshot,
+                self.staged_model({"proposals": [response]}),
+                provider="OpenCode",
+            )
 
-        saved = json.loads(result.read_text(encoding="utf-8"))
-        self.assertEqual(saved["proposals"], [])
-        self.assertTrue(any("rejected" in issue for issue in saved["issues"]))
-
-    def test_generation_never_returns_more_than_three_proposals(self):
+    def test_generation_honors_the_configured_subsite_ceiling(self):
         proposals = []
         for index, kind in enumerate(("topic", "audience", "task", "journey")):
             proposal = self.valid_proposal()
             proposal["id"] = f"proposal-{index}"
             proposal["organizing_lens"]["kind"] = kind
             proposal["organizing_lens"]["description"] = f"Lens {kind}"
-            proposal["pages"][0]["overlap_explanation"] = (
-                "The page supports both this audience lens and the other candidate lenses."
-            )
             proposals.append(proposal)
 
         result = generate_site_proposals(
             self.snapshot,
-            lambda _prompt: json.dumps({"proposals": proposals, "unplaced_pages": []}),
+            self.staged_model({"proposals": proposals}),
             provider="OpenCode",
+            max_subsites=3,
         )
 
         saved = json.loads(result.read_text(encoding="utf-8"))
-        self.assertEqual(len(saved["proposals"]), 3)
-        self.assertTrue(
-            all(proposal["pages"][0]["overlap_explanation"] for proposal in saved["proposals"])
-        )
-        self.assertTrue(any("maximum of three" in issue for issue in saved["issues"]))
+        self.assertLessEqual(len(saved["proposals"]), 3)
+        self.assertTrue(any("ceiling of 3" in issue for issue in saved["issues"]))
 
-    def test_proposal_ids_are_unique_in_the_saved_artifact(self):
+    def test_duplicate_subsite_ids_fail_discovery_without_writing_an_artifact(self):
         first = self.valid_proposal()
         first["pages"][0]["overlap_explanation"] = "This page supports both proposals."
         second = self.valid_proposal()
@@ -263,35 +594,12 @@ class SiteProposalTests(unittest.TestCase):
         second["organizing_lens"]["description"] = "Audience"
         second["pages"][0]["overlap_explanation"] = "This page supports both proposals."
 
-        result = generate_site_proposals(
-            self.snapshot,
-            lambda _prompt: json.dumps({"proposals": [first, second], "unplaced_pages": []}),
-            provider="OpenCode",
-        )
-
-        saved = json.loads(result.read_text(encoding="utf-8"))
-        self.assertEqual([proposal["id"] for proposal in saved["proposals"]], ["habitat"])
-        self.assertTrue(any("duplicate proposal id" in issue for issue in saved["issues"]))
-
-    def test_unexplained_overlap_is_removed_and_page_is_marked_unplaced(self):
-        first = self.valid_proposal()
-        second = self.valid_proposal()
-        second["id"] = "second"
-        second["organizing_lens"]["kind"] = "audience"
-        second["organizing_lens"]["description"] = "Audience"
-
-        result = generate_site_proposals(
-            self.snapshot,
-            lambda _prompt: json.dumps({"proposals": [first, second], "unplaced_pages": []}),
-            provider="OpenCode",
-        )
-
-        saved = json.loads(result.read_text(encoding="utf-8"))
-        self.assertEqual(saved["proposals"], [])
-        self.assertEqual(
-            [page["clean_page"] for page in saved["unplaced_pages"]], [self.clean_page]
-        )
-        self.assertTrue(any("unexplained overlap" in issue for issue in saved["issues"]))
+        with self.assertRaisesRegex(ValueError, "discovery failed"):
+            generate_site_proposals(
+                self.snapshot,
+                self.staged_model({"proposals": [first, second]}),
+                provider="OpenCode",
+            )
 
     def test_clean_page_without_a_page_summary_is_still_accounted_for(self):
         extra_path = self.snapshot / "pages" / "unclassified.md"
@@ -299,7 +607,7 @@ class SiteProposalTests(unittest.TestCase):
 
         result = generate_site_proposals(
             self.snapshot,
-            lambda _prompt: json.dumps({"proposals": [], "unplaced_pages": []}),
+            self.staged_model({"proposals": []}),
             provider="OpenCode",
         )
 
@@ -355,14 +663,14 @@ class SiteProposalTests(unittest.TestCase):
 
         result = generate_site_proposals(
             self.snapshot,
-            lambda _prompt: json.dumps({"proposals": [response], "unplaced_pages": []}),
+            self.staged_model({"proposals": [response]}),
             provider="OpenCode",
         )
 
         saved = json.loads(result.read_text(encoding="utf-8"))
-        self.assertEqual(saved["proposals"], [])
+        self.assertEqual(len(saved["proposals"]), 1)
         self.assertEqual(
-            {page["clean_page"] for page in saved["unplaced_pages"]},
+            {page for section in saved["proposals"][0]["navigation"] for page in section["pages"]},
             {self.clean_page, extra_path},
         )
 
