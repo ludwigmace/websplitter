@@ -8,6 +8,7 @@ from .provenance import archive_revision, artifact_is_current, provenance, statu
 from .summaries import PROCESSING_NOTICE, page_evidence_context
 
 _LENSES = {"topic", "audience", "task", "journey", "other"}
+MAX_PROMPT_CHARACTERS = 20_000
 
 
 def _extract_json(response: str) -> dict[str, Any]:
@@ -160,32 +161,35 @@ def _read_summaries(snapshot: Path) -> tuple[list[dict[str, Any]], dict[str, dic
     return pages, evidence
 
 
-def _prompt(pages: list[dict[str, Any]]) -> str:
+def _prompt(pages: list[dict[str, Any]], max_subsites: int = 6) -> str:
+    catalog = [
+        {
+            key: page[key]
+            for key in ("clean_page", "source_url", "summary", "observations", "issues")
+            if key in page
+        }
+        for page in pages
+    ]
     return (
-        "Generate up to three meaningfully distinct Site Proposals using only these Page "
-        "Summaries and their cited source evidence. Do not invent page topics, audiences, "
-        "tasks, or facts. If the evidence supports fewer coherent proposals, return fewer. "
-        "Every rationale, purpose, audience, tradeoff, page assignment reason, and navigation "
-        "rationale must cite one or more supported Page Summary claims and their original source "
-        "evidence. Include all pages in a proposal, or return them as unplaced with an evidence-"
-        "based reason. When a page occurs in multiple proposals, explain the overlap in each "
-        "membership. Navigation page paths must be proposal members. The organizing lens kind "
-        "must be topic, audience, task, journey, or other. Return one JSON object with shape: "
-        '{"proposals":[{"id":"stable-id","name":"name","organizing_lens":{"kind":"topic",'
-        '"description":"lens","citations":[citation]},"purpose":claim,"audience":claim,'
-        '"rationale":claim,"tradeoffs":claim,"pages":[{"clean_page":"pages/page.md",'
-        '"reason":"why included","overlap_explanation":null,"citations":[citation]}],'
-        '"navigation":[{"label":"section","pages":["pages/page.md"],"rationale":claim}]}],'
-        '"unplaced_pages":[{"clean_page":"pages/page.md","reason":claim}]}. A citation has '
-        '{"clean_page":"pages/page.md","page_summary_fields":["summary",'
+        "Discover one coordinated set of Proposed Subsite concepts from this compact Page "
+        "Summary catalog. Do not generate competing alternative sets. Do not invent topics, "
+        "audiences, tasks, or facts. Return no more than "
+        f"{max_subsites} concepts; this is a ceiling and fewer are acceptable. Each concept "
+        "must contain id, name, organizing_lens, purpose, audience, rationale, and tradeoffs. "
+        "The organizing_lens kind must be topic, audience, task, journey, or other. Every claim "
+        "must cite supported Page Summary fields and their original source evidence. Do not "
+        "assign pages or write navigation in this discovery step. Return one JSON object with "
+        'shape {"subsites":[{"id":"stable-id","name":"name",'
+        '"organizing_lens":{"kind":"topic","description":"lens","citations":[citation]},'
+        '"purpose":claim,"audience":claim,"rationale":claim,"tradeoffs":claim}]}. A citation '
+        'has {"clean_page":"pages/page.md","page_summary_fields":["summary",'
         '"observations.topic"],"source_evidence":["page:https://example.test/#L1"]}. Cite only '
-        "evidence listed by the named Page Summary fields. Use an empty proposals array when "
-        "there are no coherent groupings.\n\nPage Summaries:\n"
-        f"{json.dumps(pages, ensure_ascii=False)}"
+        "evidence listed by the named Page Summary fields.\n\nPage Summary catalog:\n"
+        f"{json.dumps(catalog, ensure_ascii=False)}"
     )
 
 
-def _validated_proposal(raw: Any, pages: dict[str, dict[str, set[str]]]) -> dict[str, Any] | None:
+def _validated_concept(raw: Any, pages: dict[str, dict[str, set[str]]]) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     proposal_id = raw.get("id")
@@ -204,75 +208,11 @@ def _validated_proposal(raw: Any, pages: dict[str, dict[str, set[str]]]) -> dict
     lens_citations = _citation_list(lens.get("citations"), pages)
     if not isinstance(description, str) or not description.strip() or lens_citations is None:
         return None
-
     claims = {}
     for field in ("purpose", "audience", "rationale", "tradeoffs"):
         claims[field] = _claim(raw.get(field), pages)
         if claims[field] is None:
             return None
-
-    raw_memberships = raw.get("pages")
-    if not isinstance(raw_memberships, list):
-        return None
-    memberships = []
-    seen_pages = set()
-    for membership in raw_memberships:
-        if not isinstance(membership, dict):
-            return None
-        clean_page = membership.get("clean_page")
-        reason = membership.get("reason")
-        overlap = membership.get("overlap_explanation")
-        citations = _citation_list(membership.get("citations"), pages)
-        if (
-            not isinstance(clean_page, str)
-            or clean_page not in pages
-            or clean_page in seen_pages
-            or not isinstance(reason, str)
-            or not reason.strip()
-            or (overlap is not None and (not isinstance(overlap, str) or not overlap.strip()))
-            or citations is None
-        ):
-            return None
-        seen_pages.add(clean_page)
-        memberships.append(
-            {
-                "clean_page": clean_page,
-                "reason": reason.strip(),
-                "overlap_explanation": overlap.strip() if isinstance(overlap, str) else None,
-                "citations": citations,
-            }
-        )
-    if not memberships:
-        return None
-
-    raw_navigation = raw.get("navigation")
-    if not isinstance(raw_navigation, list) or not raw_navigation:
-        return None
-    navigation = []
-    for section in raw_navigation:
-        if not isinstance(section, dict):
-            return None
-        label = section.get("label")
-        destinations = section.get("pages")
-        rationale = _claim(section.get("rationale"), pages)
-        if (
-            not isinstance(label, str)
-            or not label.strip()
-            or not isinstance(destinations, list)
-            or not destinations
-            or any(destination not in seen_pages for destination in destinations)
-            or rationale is None
-        ):
-            return None
-        navigation.append(
-            {
-                "label": label.strip(),
-                "pages": list(dict.fromkeys(destinations)),
-                "rationale": rationale,
-            }
-        )
-    if {page for section in navigation for page in section["pages"]} != seen_pages:
-        return None
     return {
         "id": proposal_id.strip(),
         "name": name.strip(),
@@ -283,8 +223,231 @@ def _validated_proposal(raw: Any, pages: dict[str, dict[str, set[str]]]) -> dict
             "citations": lens_citations,
         },
         **claims,
-        "pages": memberships,
-        "navigation": navigation,
+    }
+
+
+def _assignment_prompt(
+    concepts: list[dict[str, Any]], pages: list[dict[str, Any]]
+) -> str:
+    concept_catalog = [
+        {
+            "id": concept["id"],
+            "name": concept["name"][:200],
+            "organizing_lens": {
+                "kind": concept["organizing_lens"]["kind"],
+                "description": concept["organizing_lens"]["description"][:500],
+            },
+            "purpose": concept["purpose"]["text"][:500],
+            "audience": concept["audience"]["text"][:500],
+        }
+        for concept in concepts
+    ]
+    catalog = [
+        {
+            key: page[key]
+            for key in ("clean_page", "source_url", "summary", "observations", "issues")
+            if key in page
+        }
+        for page in pages
+    ]
+    return (
+        "Assign every submitted Clean Page to at most one Proposed Subsite in this one "
+        "coordinated set. Use only the supplied Page Summary evidence. Return exactly one "
+        "assignment record for every submitted clean_page, including pages that should remain "
+        "unplaced. Use subsite_id null for unplaced pages; otherwise use one known Subsite ID. "
+        "Each record has clean_page, subsite_id, reason (a cited claim), overlap_explanation "
+        "(null), and citations. Citations must refer to supported Page Summary fields and their "
+        "listed source evidence. Return JSON: "
+        '{"assignments":[{"clean_page":"pages/page.md","subsite_id":"id-or-null",'
+        '"reason":{"text":"reason","citations":[citation]},'
+        '"overlap_explanation":null,"citations":[citation]}]}. '
+        f"\n\nProposed Subsites:\n{json.dumps(concept_catalog, ensure_ascii=False)}"
+        f"\n\nPage Summary batch:\n{json.dumps(catalog, ensure_ascii=False)}"
+    )
+
+
+def _bounded_batches(
+    pages: list[dict[str, Any]],
+    prompt: Callable[[list[dict[str, Any]]], str],
+) -> list[list[dict[str, Any]]]:
+    batches: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for page in pages:
+        candidate = [*current, page]
+        if len(prompt(candidate)) <= MAX_PROMPT_CHARACTERS:
+            current = candidate
+            continue
+        if not current:
+            raise ValueError(
+                "A single Clean Page cannot fit in the 20,000-character prompt budget; "
+                "shorten its Page Summary and try again"
+            )
+        batches.append(current)
+        current = [page]
+        if len(prompt(current)) > MAX_PROMPT_CHARACTERS:
+            raise ValueError(
+                "A single Clean Page cannot fit in the 20,000-character prompt budget; "
+                "shorten its Page Summary and try again"
+            )
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _parse_assignment_batch(
+    raw: Any,
+    submitted_pages: list[dict[str, Any]],
+    concept_ids: set[str],
+    evidence: dict[str, dict[str, set[str]]],
+) -> list[dict[str, Any]] | None:
+    if not isinstance(raw, dict) or not isinstance(raw.get("assignments"), list):
+        return None
+    expected = {page["clean_page"] for page in submitted_pages}
+    assignments: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw["assignments"]:
+        if not isinstance(item, dict):
+            return None
+        clean_page = item.get("clean_page")
+        subsite_id = item.get("subsite_id")
+        reason = _claim(item.get("reason"), evidence)
+        citations = _citation_list(item.get("citations"), evidence)
+        overlap = item.get("overlap_explanation")
+        if (
+            not isinstance(clean_page, str)
+            or clean_page not in expected
+            or clean_page in seen
+            or (subsite_id is not None and (not isinstance(subsite_id, str) or subsite_id not in concept_ids))
+            or reason is None
+            or citations is None
+            or (overlap is not None and (not isinstance(overlap, str) or not overlap.strip()))
+        ):
+            return None
+        seen.add(clean_page)
+        assignments.append(
+            {
+                "clean_page": clean_page,
+                "subsite_id": subsite_id,
+                "reason": reason,
+                "overlap_explanation": overlap.strip() if isinstance(overlap, str) else None,
+                "citations": citations,
+            }
+        )
+    return assignments if seen == expected else None
+
+
+def _navigation_prompt(concept: dict[str, Any], pages: list[dict[str, Any]]) -> str:
+    concept_context = {
+        "id": concept["id"],
+        "name": concept["name"][:200],
+        "organizing_lens": {
+            "kind": concept["organizing_lens"]["kind"],
+            "description": concept["organizing_lens"]["description"][:500],
+        },
+        "purpose": concept["purpose"]["text"][:500],
+    }
+    catalog = [
+        {
+            key: page[key]
+            for key in ("clean_page", "source_url", "summary", "observations", "issues")
+            if key in page
+        }
+        for page in pages
+    ]
+    return (
+        "Create a useful navigation outline for this Proposed Subsite. Cover every submitted "
+        "Clean Page exactly once across the navigation sections; do not include other pages. "
+        "Use only supported Page Summary evidence in each rationale. Return JSON with shape "
+        '{"navigation":[{"label":"section","pages":["pages/page.md"],'
+        '"rationale":{"text":"why these pages belong here","citations":[citation]}}]}. '
+        "If retrying, correct any invalid or omitted page paths. "
+        f"\n\nProposed Subsite:\n{json.dumps(concept_context, ensure_ascii=False)}"
+        f"\n\nAssigned Page Summary batch:\n{json.dumps(catalog, ensure_ascii=False)}"
+    )
+
+
+def _parse_navigation(
+    raw: Any,
+    submitted_pages: list[dict[str, Any]],
+    evidence: dict[str, dict[str, set[str]]],
+) -> tuple[list[dict[str, Any]], set[str], bool]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("navigation"), list):
+        return [], set(), False
+    expected = {page["clean_page"] for page in submitted_pages}
+    navigation: list[dict[str, Any]] = []
+    covered: set[str] = set()
+    valid = True
+    for section in raw["navigation"]:
+        if not isinstance(section, dict):
+            valid = False
+            continue
+        label = section.get("label")
+        destinations = section.get("pages")
+        rationale = _claim(section.get("rationale"), evidence)
+        if (
+            not isinstance(label, str)
+            or not label.strip()
+            or not isinstance(destinations, list)
+            or not destinations
+            or any(
+                not isinstance(destination, str)
+                or destination not in expected
+                or destination in covered
+                for destination in destinations
+            )
+            or rationale is None
+        ):
+            valid = False
+            continue
+        normalized_destinations = list(dict.fromkeys(destinations))
+        covered.update(normalized_destinations)
+        navigation.append(
+            {
+                "label": label.strip(),
+                "pages": normalized_destinations,
+                "rationale": rationale,
+            }
+        )
+    complete = valid and covered == expected
+    return navigation, covered, complete
+
+
+def _fallback_navigation(
+    clean_page: str, page: dict[str, Any], evidence: dict[str, dict[str, set[str]]]
+) -> dict[str, Any]:
+    claims = evidence.get(clean_page, {})
+    preferred_fields = (
+        "summary",
+        "observations.topic",
+        "observations.page_type",
+        "observations.audience",
+        *sorted(name for name in claims if name.startswith("observations.")),
+    )
+    field = next((name for name in preferred_fields if claims.get(name)), None)
+    if field is None:
+        raise ValueError(
+            f"Navigation could not be generated for {clean_page}: no cited Page Summary evidence "
+            "is available for the deterministic fallback"
+        )
+    source_evidence = min(claims[field])
+    citation = {
+        "clean_page": clean_page,
+        "page_summary_fields": [field],
+        "source_evidence": [source_evidence],
+    }
+    summary = page.get("observations", {}).get("topic")
+    label = (
+        summary.get("value")
+        if isinstance(summary, dict) and isinstance(summary.get("value"), str)
+        else Path(clean_page).stem.replace("-", " ").replace("_", " ").title()
+    )
+    return {
+        "label": label or Path(clean_page).stem,
+        "pages": [clean_page],
+        "rationale": {
+            "text": "This page is included based on its cited Page Summary evidence.",
+            "citations": [citation],
+        },
     }
 
 
@@ -293,8 +456,15 @@ def generate_site_proposals(
     model: Callable[[str], str],
     *,
     provider: str,
+    max_subsites: int = 6,
 ) -> Path:
-    """Generate evidence-checked alternative Site Proposals from Page Summaries."""
+    """Generate one evidence-checked coordinated set of Proposed Subsites."""
+    if (
+        not isinstance(max_subsites, int)
+        or isinstance(max_subsites, bool)
+        or max_subsites <= 0
+    ):
+        raise ValueError("max_subsites must be a positive integer")
     snapshot = Path(snapshot_path)
     if not (snapshot / "snapshot.json").is_file() or not (snapshot / "pages").is_dir():
         raise ValueError("path does not contain a Crawl Snapshot")
@@ -305,119 +475,207 @@ def generate_site_proposals(
     if isinstance(summary_data, dict) and not artifact_is_current(snapshot, summary_data):
         raise ValueError("Page Summaries are stale; regenerate them with summarize")
     summary_pages, source_evidence = _read_summaries(snapshot)
+    discovery_prompt = _prompt(summary_pages, max_subsites)
+    if len(discovery_prompt) > MAX_PROMPT_CHARACTERS:
+        raise ValueError(
+            "Page Summary discovery catalog exceeds the 20,000-character prompt budget; "
+            "reduce the Crawl Snapshot or its Page Summaries and try again"
+        )
     issues: list[str] = []
     try:
-        generated = _extract_json(model(_prompt(summary_pages)))
-        raw_proposals = generated.get("proposals")
-        if not isinstance(raw_proposals, list):
-            raw_proposals = []
-            issues.append("proposal list is missing or malformed")
-        proposals = []
-        seen_signatures = set()
-        seen_ids = set()
-        for raw in raw_proposals:
-            proposal = _validated_proposal(raw, source_evidence)
-            if proposal is None:
-                issues.append("a proposal was rejected because it was incomplete or unsupported")
-                continue
-            if proposal["id"] in seen_ids:
-                issues.append(f"duplicate proposal id was rejected: {proposal['id']}")
-                continue
-            signature = (
-                proposal["organizing_lens"]["kind"],
-                " ".join(proposal["organizing_lens"]["description"].casefold().split()),
-                tuple(sorted(item["clean_page"] for item in proposal["pages"])),
-            )
-            if signature in seen_signatures:
-                issues.append("a duplicate Site Proposal was rejected")
-                continue
-            seen_ids.add(proposal["id"])
-            seen_signatures.add(signature)
-            proposals.append(proposal)
-            if len(proposals) == 3:
-                if len(raw_proposals) > 3:
-                    issues.append("proposals beyond the maximum of three were ignored")
-                break
+        discovery = _extract_json(model(discovery_prompt))
+    except (json.JSONDecodeError, TypeError, ValueError, OSError, RuntimeError, TimeoutError) as error:
+        raise ValueError(f"Proposed Subsite discovery failed: {error}") from error
+    raw_concepts = discovery.get("subsites")
+    if not isinstance(raw_concepts, list):
+        raise TypeError("Proposed Subsite discovery failed: response has no subsites list")
 
-        raw_unplaced = generated.get("unplaced_pages", [])
-        if not isinstance(raw_unplaced, list):
-            raw_unplaced = []
-            issues.append("unplaced page list is malformed")
-    except (
-        json.JSONDecodeError,
-        TypeError,
-        ValueError,
-        OSError,
-        RuntimeError,
-        TimeoutError,
-    ) as error:
-        proposals = []
-        raw_unplaced = []
-        issues.append(f"proposal generation failed: {error}")
-
-    occurrence_count: dict[str, int] = {}
-    for proposal in proposals:
-        for membership in proposal["pages"]:
-            occurrence_count[membership["clean_page"]] = (
-                occurrence_count.get(membership["clean_page"], 0) + 1
+    concepts: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw in raw_concepts[:max_subsites]:
+        concept = _validated_concept(raw, source_evidence)
+        if concept is None or concept["id"] in seen_ids:
+            raise ValueError(
+                "Proposed Subsite discovery failed: a concept was incomplete, duplicated, "
+                "or had unsupported citations"
             )
-    retained_proposals = []
-    for proposal in proposals:
-        if any(
-            occurrence_count[membership["clean_page"]] > 1 and not membership["overlap_explanation"]
-            for membership in proposal["pages"]
-        ):
-            issues.append(f"unexplained overlap caused proposal {proposal['id']} to be removed")
-            continue
-        retained_proposals.append(proposal)
-    proposals = retained_proposals
+        seen_ids.add(concept["id"])
+        concepts.append(concept)
+    if len(raw_concepts) > max_subsites:
+        issues.append(
+            f"Proposed Subsites beyond the configured ceiling of {max_subsites} were ignored"
+        )
 
-    memberships = {item["clean_page"] for proposal in proposals for item in proposal["pages"]}
-    unplaced: dict[str, dict[str, Any]] = {}
-    for item in raw_unplaced:
-        if not isinstance(item, dict):
-            issues.append("an unplaced page entry was rejected")
-            continue
-        clean_page = item.get("clean_page")
-        reason = _claim(item.get("reason"), source_evidence)
-        if not isinstance(clean_page, str) or clean_page not in source_evidence or reason is None:
-            issues.append(
-                "an unplaced page entry was rejected because it was incomplete or unsupported"
-            )
-            continue
-        if clean_page in memberships:
-            issues.append(f"assigned page was also marked unplaced: {clean_page}")
-            continue
-        unplaced[clean_page] = {"clean_page": clean_page, "reason": reason}
-    for page in summary_pages:
-        clean_page = page["clean_page"]
-        if clean_page not in memberships and clean_page not in unplaced:
-            unplaced[clean_page] = {
-                "clean_page": clean_page,
+    pages_by_path = {page["clean_page"]: page for page in summary_pages}
+    assignments: list[dict[str, Any]] = []
+    if concepts:
+        assignment_prompt = lambda batch: _assignment_prompt(concepts, batch)
+        assignment_batches = _bounded_batches(summary_pages, assignment_prompt)
+        for batch in assignment_batches:
+            prompt = assignment_prompt(batch)
+            validated: list[dict[str, Any]] | None = None
+            for attempt in range(3):
+                try:
+                    response = _extract_json(model(prompt))
+                    validated = _parse_assignment_batch(
+                        response,
+                        batch,
+                        seen_ids,
+                        source_evidence,
+                    )
+                except (
+                    json.JSONDecodeError,
+                    TypeError,
+                    ValueError,
+                    OSError,
+                    RuntimeError,
+                    TimeoutError,
+                ):
+                    validated = None
+                if validated is not None:
+                    break
+                if attempt < 2:
+                    issues.append("an invalid page assignment batch was retried")
+            if validated is None:
+                issues.append(
+                    "page assignment batch failed validation after two retries; its pages "
+                    "were left unplaced"
+                )
+                assignments.extend(
+                    {
+                        "clean_page": page["clean_page"],
+                        "subsite_id": None,
+                        "reason": {
+                            "text": (
+                                "Page assignment could not be validated after two retries; "
+                                "left explicitly unplaced."
+                            ),
+                            "citations": [],
+                        },
+                        "overlap_explanation": None,
+                        "citations": [],
+                    }
+                    for page in batch
+                )
+            else:
+                assignments.extend(validated)
+    else:
+        assignments = [
+            {
+                "clean_page": page["clean_page"],
+                "subsite_id": None,
                 "reason": {
-                    "text": "No source-supported proposal assignment was generated.",
+                    "text": "No Proposed Subsite was supported by the discovery step.",
                     "citations": [],
                 },
+                "overlap_explanation": None,
+                "citations": [],
             }
+            for page in summary_pages
+        ]
+
+    proposals = []
+    for concept in concepts:
+        proposal = {**concept, "pages": [], "navigation": []}
+        assigned = [
+            assignment
+            for assignment in assignments
+            if assignment["subsite_id"] == concept["id"]
+        ]
+        proposal["pages"] = [
+            {
+                "clean_page": assignment["clean_page"],
+                "reason": assignment["reason"]["text"],
+                "overlap_explanation": assignment["overlap_explanation"],
+                "citations": assignment["citations"],
+            }
+            for assignment in assigned
+        ]
+
+        navigation_pages = [pages_by_path[item["clean_page"]] for item in assigned]
+        if navigation_pages:
+            navigation_prompt = lambda batch, current=concept: _navigation_prompt(current, batch)
+            navigation_batches = _bounded_batches(navigation_pages, navigation_prompt)
+            for batch in navigation_batches:
+                prompt = navigation_prompt(batch)
+                parsed_navigation: list[dict[str, Any]] = []
+                covered: set[str] = set()
+                complete = False
+                for attempt in range(2):
+                    try:
+                        raw_navigation = _extract_json(model(prompt))
+                        parsed_navigation, covered, complete = _parse_navigation(
+                            raw_navigation,
+                            batch,
+                            source_evidence,
+                        )
+                    except (
+                        json.JSONDecodeError,
+                        TypeError,
+                        ValueError,
+                        OSError,
+                        RuntimeError,
+                        TimeoutError,
+                    ):
+                        parsed_navigation, covered, complete = [], set(), False
+                    if complete:
+                        break
+                    if attempt == 0:
+                        issues.append("an invalid or incomplete navigation batch was retried")
+                if not complete:
+                    issues.append(
+                        f"deterministic navigation fallback was used for Subsite {concept['id']}"
+                    )
+                    parsed_navigation.extend(
+                        _fallback_navigation(page["clean_page"], page, source_evidence)
+                        for page in batch
+                        if page["clean_page"] not in covered
+                    )
+                proposal["navigation"].extend(parsed_navigation)
+        if proposal["pages"]:
+            proposals.append(proposal)
+
+    assigned_paths = {
+        assignment["clean_page"]
+        for assignment in assignments
+        if assignment["subsite_id"] is not None
+    }
+    unplaced = [
+        {
+            "clean_page": assignment["clean_page"],
+            "reason": assignment["reason"],
+        }
+        for assignment in assignments
+        if assignment["subsite_id"] is None
+    ]
+    for page in summary_pages:
+        clean_page = page["clean_page"]
+        if clean_page not in assigned_paths and all(
+            entry["clean_page"] != clean_page for entry in unplaced
+        ):
+            unplaced.append(
+                {
+                    "clean_page": clean_page,
+                    "reason": {
+                        "text": "No source-supported Subsite assignment was generated.",
+                        "citations": [],
+                    },
+                }
+            )
+
+    artifact_data = {
+        "schema_version": 1,
+        "provenance": provenance(snapshot, ["page-summaries.json"]),
+        "processing": {"provider": provider, "notice": PROCESSING_NOTICE},
+        "source_page_summaries": "page-summaries.json",
+        "proposals": proposals,
+        "unplaced_pages": unplaced,
+        "issues": issues,
+    }
+    artifact_text = json.dumps(artifact_data, indent=2, ensure_ascii=False) + "\n"
     destination = snapshot / "site-proposals.json"
     archive_revision(snapshot, destination, "site-proposals")
-    destination.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "provenance": provenance(snapshot, ["page-summaries.json"]),
-                "processing": {"provider": provider, "notice": PROCESSING_NOTICE},
-                "source_page_summaries": "page-summaries.json",
-                "proposals": [proposal for proposal in proposals if proposal["pages"]],
-                "unplaced_pages": list(unplaced.values()),
-                "issues": issues,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    destination.write_text(artifact_text, encoding="utf-8")
     return destination
 
 

@@ -52,6 +52,12 @@ def build_parser():
         "propose", help="generate evidence-based Site Proposals from Page Summaries"
     )
     propose.add_argument("snapshot", help="directory containing a Crawl Snapshot")
+    propose.add_argument(
+        "--max-subsites",
+        type=int,
+        default=6,
+        help="maximum number of coordinated Proposed Subsites to generate (default: 6)",
+    )
     review = commands.add_parser(
         "review", help="inspect and edit the human-readable Site Proposal artifact"
     )
@@ -137,6 +143,7 @@ def main(argv=None):
                 args.snapshot,
                 OpenCodeModel(title="Generate evidence-based Site Proposals"),
                 provider="OpenCode configured model provider",
+                max_subsites=args.max_subsites,
             )
         except (OSError, TypeError, ValueError, RuntimeError) as error:
             print(f"Site Proposal generation failed: {error}", file=sys.stderr)
