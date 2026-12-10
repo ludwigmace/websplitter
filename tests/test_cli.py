@@ -166,6 +166,99 @@ class ProposalCliTests(unittest.TestCase):
         self.assertIn("Navigation: Restoration → pages/river.md", output.getvalue())
         self.assertIn("Inspect one extraction warning.", output.getvalue())
 
+    def test_review_reports_page_coverage_shared_membership_and_all_unplaced_pages(self):
+        with TemporaryDirectory() as temp_dir:
+            snapshot = Path(temp_dir)
+            for clean_page in (
+                "pages/placed.md",
+                "pages/shared.md",
+                "pages/unplaced-one.md",
+                "pages/unplaced-two.md",
+            ):
+                page_path = snapshot / clean_page
+                page_path.parent.mkdir(parents=True, exist_ok=True)
+                page_path.write_text("Clean Page content.", encoding="utf-8")
+            (snapshot / "page-summaries.json").write_text(
+                json.dumps(
+                    {
+                        "pages": [
+                            {
+                                "clean_page": "pages/placed.md",
+                                "summary": {"text": "A placed page summary."},
+                            },
+                            {
+                                "clean_page": "pages/shared.md",
+                                "summary": {"text": "A shared page summary."},
+                            },
+                            {
+                                "clean_page": "pages/unplaced-one.md",
+                                "summary": {"text": "First unplaced summary."},
+                            },
+                            {
+                                "clean_page": "pages/unplaced-two.md",
+                                "summary": {"text": "Second unplaced summary."},
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (snapshot / "site-proposals.json").write_text(
+                json.dumps(
+                    {
+                        "proposals": [
+                            {
+                                "id": "habitat",
+                                "name": "Habitat restoration",
+                                "pages": [
+                                    {"clean_page": "pages/placed.md"},
+                                    {"clean_page": "pages/shared.md"},
+                                ],
+                            },
+                            {
+                                "id": "streams",
+                                "name": "Stream access",
+                                "pages": [{"clean_page": "pages/shared.md"}],
+                            },
+                        ],
+                        "unplaced_pages": [
+                            {
+                                "clean_page": "pages/unplaced-one.md",
+                                "reason": {"text": "No supporting evidence."},
+                            },
+                            {
+                                "clean_page": "pages/unplaced-two.md",
+                                "reason": {"text": "Outside the proposal scope."},
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            output = io.StringIO()
+
+            with redirect_stdout(output):
+                result = main(["review", str(snapshot)])
+
+        review = output.getvalue()
+        self.assertEqual(result, 0)
+        self.assertIn("Total Clean Pages: 4", review)
+        self.assertIn("Unique placed Clean Pages: 2", review)
+        self.assertIn("Placement: 50.0%", review)
+        self.assertIn("Shared Clean Pages: 1", review)
+        self.assertIn("Unplaced Clean Pages: 2", review)
+        self.assertIn("pages/shared.md", review)
+        self.assertIn("habitat", review)
+        self.assertIn("streams", review)
+        self.assertIn("pages/unplaced-one.md", review)
+        self.assertIn("First unplaced summary.", review)
+        self.assertIn("No supporting evidence.", review)
+        self.assertIn("pages/unplaced-two.md", review)
+        self.assertIn("Second unplaced summary.", review)
+        self.assertIn("Outside the proposal scope.", review)
+        self.assertIn("reviewable", review.casefold())
+        self.assertIn("do not by themselves fail generation", review.casefold())
+
 
 if __name__ == "__main__":
     unittest.main()

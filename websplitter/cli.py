@@ -1,6 +1,8 @@
 import argparse
+import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from .capture import MAX_ASSET_BYTES, CaptureError
 from .content_skills import generate_content_skill
@@ -156,13 +158,75 @@ def main(argv=None):
         except (OSError, TypeError, ValueError) as error:
             print(f"Site Proposal review failed: {error}", file=sys.stderr)
             return 1
+        snapshot = Path(args.snapshot)
         artifact = Path(args.snapshot) / "site-proposals.json"
+        summary_by_page: dict[str, dict[str, Any]] = {}
+        summary_artifact = snapshot / "page-summaries.json"
+        if summary_artifact.is_file():
+            try:
+                summary_data = json.loads(
+                    summary_artifact.read_text(encoding="utf-8")
+                )
+            except (OSError, TypeError, ValueError):
+                summary_data = {}
+            summary_pages = summary_data.get("pages") if isinstance(summary_data, dict) else None
+            if isinstance(summary_pages, list):
+                for page in summary_pages:
+                    if not isinstance(page, dict):
+                        continue
+                    clean_page = page.get("clean_page")
+                    if isinstance(clean_page, str):
+                        summary_by_page[clean_page] = page
+        pages_root = snapshot / "pages"
+        clean_pages = (
+            {
+                path.relative_to(snapshot).as_posix()
+                for path in pages_root.rglob("*.md")
+            }
+            if pages_root.is_dir()
+            else set(summary_by_page)
+        )
+        memberships: dict[str, dict[int, str]] = {}
+        for proposal_index, proposal in enumerate(data["proposals"]):
+            pages = proposal.get("pages")
+            if not isinstance(pages, list):
+                continue
+            proposal_id = proposal.get("id")
+            proposal_name = proposal.get("name")
+            if isinstance(proposal_id, str) and isinstance(proposal_name, str):
+                proposal_label = f"{proposal_id} ({proposal_name})"
+            elif isinstance(proposal_id, str):
+                proposal_label = proposal_id
+            elif isinstance(proposal_name, str):
+                proposal_label = proposal_name
+            else:
+                proposal_label = "(unnamed Site Proposal)"
+            for page in pages:
+                if not isinstance(page, dict):
+                    continue
+                clean_page = page.get("clean_page")
+                if isinstance(clean_page, str) and clean_page in clean_pages:
+                    memberships.setdefault(clean_page, {})[proposal_index] = proposal_label
+        placed_pages = set(memberships)
+        shared_pages = {
+            clean_page: list(proposal_labels.values())
+            for clean_page, proposal_labels in memberships.items()
+            if len(proposal_labels) > 1
+        }
+        total_pages = len(clean_pages)
+        placement_percentage = 100 * len(placed_pages) / total_pages if total_pages else 0
+
         print(f"Site Proposal review: {artifact}")
         if data.get("artifact_status") == "stale":
             print("Site Proposals: stale (upstream artifacts changed; regenerate before approval)")
         else:
             print("Site Proposals: current")
         print("Edit this human-readable JSON artifact directly; approve selected IDs when ready.")
+        print(f"Total Clean Pages: {total_pages}")
+        print(f"Unique placed Clean Pages: {len(placed_pages)}")
+        print(f"Placement: {placement_percentage:.1f}%")
+        print(f"Shared Clean Pages: {len(shared_pages)}")
+        print(f"Unplaced Clean Pages: {len(clean_pages - placed_pages)}")
         for proposal in data["proposals"]:
             approval = proposal.get("approval")
             status = (
@@ -207,14 +271,41 @@ def main(argv=None):
                         else ""
                     )
                     print(f"  Navigation: {section.get('label', '(unnamed)')} → {paths}")
+        if shared_pages:
+            print("Shared Clean Pages:")
+            for clean_page, proposal_labels in sorted(shared_pages.items()):
+                print(
+                    f"  {clean_page} — Proposed Subsites: {', '.join(proposal_labels)}"
+                )
+        unplaced = data.get("unplaced_pages")
+        if isinstance(unplaced, list) and unplaced:
+            print("Unplaced Clean Pages (reviewable; do not by themselves fail generation):")
+            for item in unplaced:
+                if not isinstance(item, dict):
+                    continue
+                clean_page = item.get("clean_page")
+                if not isinstance(clean_page, str):
+                    continue
+                summary = summary_by_page.get(clean_page, {}).get("summary")
+                summary_text = summary.get("text") if isinstance(summary, dict) else None
+                reason = item.get("reason")
+                reason_text = reason.get("text") if isinstance(reason, dict) else None
+                summary_text = (
+                    " ".join(summary_text.split())
+                    if isinstance(summary_text, str) and summary_text.strip()
+                    else "(no Page Summary available)"
+                )
+                reason_text = (
+                    " ".join(reason_text.split())
+                    if isinstance(reason_text, str) and reason_text.strip()
+                    else "(no recorded reason)"
+                )
+                print(f"  {clean_page} — Summary: {summary_text} — Reason: {reason_text}")
         issues = data.get("issues")
         if isinstance(issues, list) and issues:
             print("Inspection notes:")
             for issue in issues:
                 print(f"  - {issue}")
-        unplaced = data.get("unplaced_pages")
-        if isinstance(unplaced, list) and unplaced:
-            print(f"Unplaced pages: {len(unplaced)} (see {artifact})")
         return 0
     if args.command == "approve":
         try:
