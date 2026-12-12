@@ -11,6 +11,9 @@ from .proposals import require_approved_site_proposal
 from .provenance import archive_revision, artifact_is_current
 
 _CATEGORIES = {"scope", "terminology", "source_grounding", "unknowns"}
+_MAX_PROMPT_CHARACTERS = 20_000
+_MODEL_FIXED_CONTEXT_RESERVE = 100
+_SUGGESTION_PROMPT_BUDGET = 16_000
 
 
 def _fingerprint(value: Any) -> str:
@@ -26,7 +29,10 @@ def _extract_cases(response: str) -> list[dict[str, Any]]:
 
 
 def _validate_cases(
-    raw_cases: list[dict[str, Any]], sources: list[dict[str, Any]]
+    raw_cases: list[dict[str, Any]],
+    sources: list[dict[str, Any]],
+    *,
+    require_all_categories: bool = True,
 ) -> list[dict[str, Any]]:
     evidence_by_page = {
         source["clean_page"]: {
@@ -89,17 +95,80 @@ def _validate_cases(
         )
         seen_ids.add(case_id)
         categories.add(category)
-    if categories != _CATEGORIES:
+    if require_all_categories and categories != _CATEGORIES:
         missing = ", ".join(sorted(_CATEGORIES - categories))
         raise ValueError(f"Skill Test set must cover every behavior category; missing: {missing}")
     return cases
 
 
-def _suggestion_prompt(proposal: dict[str, Any], sources: list[dict[str, Any]]) -> str:
+def _claim_text(value: Any, limit: int = 500) -> str:
+    text = value.get("text") if isinstance(value, dict) else value
+    return text[:limit] if isinstance(text, str) else ""
+
+
+def _proposal_index(proposal: dict[str, Any]) -> dict[str, Any]:
+    lens = proposal.get("organizing_lens")
+    navigation = proposal.get("navigation")
+    return {
+        "id": str(proposal.get("id", ""))[:100],
+        "name": str(proposal.get("name", ""))[:200],
+        "organizing_lens": {
+            "kind": lens.get("kind", "")[:100],
+            "description": str(lens.get("description", ""))[:500],
+        }
+        if isinstance(lens, dict)
+        else {},
+        "purpose": _claim_text(proposal.get("purpose")),
+        "audience": _claim_text(proposal.get("audience")),
+        "navigation_sections": [
+            section["label"][:100]
+            for section in navigation[:100]
+            if isinstance(section, dict) and isinstance(section.get("label"), str)
+        ]
+        if isinstance(navigation, list)
+        else [],
+    }
+
+
+def _sample_evidence(source: dict[str, Any]) -> list[dict[str, Any]]:
+    lines = [
+        item
+        for item in source.get("evidence", [])
+        if isinstance(item, dict)
+        and item.get("source") == "Clean Page"
+        and isinstance(item.get("id"), str)
+        and isinstance(item.get("text"), str)
+    ]
+    if not lines:
+        return []
+    sample_count = min(8, len(lines))
+    if sample_count == 1:
+        selected = [lines[0]]
+    else:
+        indexes = {
+            round(index * (len(lines) - 1) / (sample_count - 1))
+            for index in range(sample_count)
+        }
+        selected = [lines[index] for index in sorted(indexes)]
+    return [{"id": item["id"], "text": item["text"][:240]} for item in selected]
+
+
+def _suggestion_prompt(
+    proposal: dict[str, Any], section_label: str, sources: list[dict[str, Any]]
+) -> str:
+    source_index = [
+        {
+            "clean_page": source["clean_page"],
+            "evidence": _sample_evidence(source),
+        }
+        for source in sources
+    ]
     return (
-        "Propose a representative Skill Test set for this Content Skill using only the "
-        "approved Site Proposal and source evidence. Include at least one test in each "
-        "category: scope, terminology, source_grounding, and unknowns. Tests should ask a "
+        "Propose candidate Skill Test cases for this Content Skill using only the approved "
+        "Proposed Subsite and sampled source evidence. Cover this navigation section while "
+        "keeping cases useful for the whole subsite. Include cases in any applicable categories "
+        "from scope, terminology, source_grounding, and unknowns; the merged test set must cover "
+        "all four. Tests should ask a "
         "realistic question or task. Each expected point must be a specific source-backed "
         "claim and cite a Clean Page and evidence IDs supplied below. For an unknowns test, "
         "ask about information the sources do not establish and expect the Content Skill to "
@@ -108,9 +177,97 @@ def _suggestion_prompt(proposal: dict[str, Any], sources: list[dict[str, Any]]) 
         '"task":"question or task","expected_points":[{"point":"expected behavior or fact",'
         '"clean_page":"pages/page.md","evidence_ids":["page:..."]}]}]}. Do not invent evidence '
         "IDs. These are editable suggestions for developer review, not authoritative tests.\n\n"
-        f"Approved Site Proposal:\n{json.dumps(proposal, ensure_ascii=False)}\n\n"
-        f"Source evidence:\n{json.dumps(sources, ensure_ascii=False)}"
+        f"Approved Proposed Subsite:\n"
+        f"{json.dumps(_proposal_index(proposal), ensure_ascii=False)}\n\n"
+        f"Navigation section: {section_label[:200]}\n"
+        f"Compact source index and sampled line evidence:\n"
+        f"{json.dumps(source_index, ensure_ascii=False)}"
     )
+
+
+def _navigation_batches(
+    proposal: dict[str, Any], sources: list[dict[str, Any]]
+) -> list[tuple[str, list[dict[str, Any]], str]]:
+    source_by_page = {source["clean_page"]: source for source in sources}
+    sections = proposal.get("navigation")
+    section_pages: list[tuple[str, list[dict[str, Any]]]] = []
+    assigned: set[str] = set()
+    if isinstance(sections, list):
+        for section in sections:
+            if not isinstance(section, dict) or not isinstance(section.get("pages"), list):
+                continue
+            label = section.get("label")
+            label = label.strip() if isinstance(label, str) and label.strip() else "Navigation"
+            pages = []
+            for page in section["pages"]:
+                if isinstance(page, str) and page in source_by_page and page not in assigned:
+                    pages.append(source_by_page[page])
+                    assigned.add(page)
+            if pages:
+                section_pages.append((label, pages))
+    unplaced = [source for source in sources if source["clean_page"] not in assigned]
+    if unplaced:
+        section_pages.append(("Other Proposed Subsite pages", unplaced))
+
+    batches: list[tuple[str, list[dict[str, Any]], str]] = []
+    for label, pages in section_pages:
+        current: list[dict[str, Any]] = []
+        for page in pages:
+            candidate = [*current, page]
+            prompt = _suggestion_prompt(proposal, label, candidate)
+            if len(prompt) <= _SUGGESTION_PROMPT_BUDGET:
+                current = candidate
+                continue
+            if current:
+                batches.append((label, current, _suggestion_prompt(proposal, label, current)))
+            current = [page]
+            prompt = _suggestion_prompt(proposal, label, current)
+            if len(prompt) > _SUGGESTION_PROMPT_BUDGET:
+                raise ValueError(
+                    "A sampled Clean Page cannot fit in the Skill Test suggestion prompt budget"
+                )
+        if current:
+            batches.append((label, current, _suggestion_prompt(proposal, label, current)))
+    if any(len(prompt) > _SUGGESTION_PROMPT_BUDGET for _, _, prompt in batches):
+        raise ValueError("Skill Test suggestion prompt exceeds its character budget")
+    return batches
+
+
+def _corrected_prompt(prompt: str, response: str, error: Exception) -> str:
+    correction = (
+        "\n\nCorrection: the previous suggestion response was invalid "
+        f"({str(error)[:300]}). Return a corrected JSON object in the requested shape only. "
+        "Use only the supplied evidence IDs.\nPrevious response excerpt:\n"
+    )
+    prompt_limit = _MAX_PROMPT_CHARACTERS - _MODEL_FIXED_CONTEXT_RESERVE
+    available = prompt_limit - len(prompt) - len(correction)
+    excerpt = response[: max(0, min(3_500, available))]
+    result = prompt + correction + excerpt
+    if len(result) > prompt_limit:
+        raise ValueError("Skill Test correction prompt exceeds its character budget")
+    return result
+
+
+def _propose_batch(
+    prompt: str,
+    batch_sources: list[dict[str, Any]],
+    model: Callable[[str], str],
+) -> list[dict[str, Any]]:
+    current_prompt = prompt
+    last_error: Exception = ValueError("empty candidate set")
+    for attempt in range(3):
+        response = model(current_prompt)
+        try:
+            raw_cases = _extract_cases(response)
+            if not raw_cases:
+                raise ValueError("model returned an empty candidate set")
+            return _validate_cases(raw_cases, batch_sources, require_all_categories=False)
+        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            last_error = error
+            if attempt < 2:
+                response_text = response if isinstance(response, str) else repr(response)
+                current_prompt = _corrected_prompt(prompt, response_text, error)
+    raise ValueError(f"Skill Test suggestions failed after two retries: {last_error}")
 
 
 def propose_skill_tests(
@@ -124,7 +281,24 @@ def propose_skill_tests(
     skill_path = skill_dir / "SKILL.md"
     if not skill_path.is_file():
         raise ValueError("generate the Content Skill before proposing Skill Tests")
-    cases = _validate_cases(_extract_cases(model(_suggestion_prompt(proposal, sources))), sources)
+    proposed_cases = []
+    seen_ids: set[str] = set()
+    for batch_number, (_, batch_sources, prompt) in enumerate(
+        _navigation_batches(proposal, sources), start=1
+    ):
+        candidates = _propose_batch(prompt, batch_sources, model)
+        for case in candidates:
+            case_id = case["id"]
+            if case_id in seen_ids:
+                case_id = f"section-{batch_number}-{case_id}"
+                suffix = 2
+                while case_id in seen_ids:
+                    case_id = f"section-{batch_number}-{suffix}-{case['id']}"
+                    suffix += 1
+                case["id"] = case_id
+            seen_ids.add(case_id)
+            proposed_cases.append(case)
+    cases = _validate_cases(proposed_cases, sources)
     artifact = skill_dir / "tests.json"
     archive_revision(snapshot, artifact, f"skills/{_skill_name(proposal_id)}-tests")
     artifact.write_text(
