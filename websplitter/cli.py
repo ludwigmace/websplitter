@@ -84,6 +84,12 @@ def build_parser():
     )
     skill_test.add_argument("snapshot", help="directory containing a Crawl Snapshot")
     skill_test.add_argument("proposal_id", help="ID of the approved Site Proposal")
+    skill_test.add_argument(
+        "--case-id",
+        action="append",
+        dest="case_ids",
+        help="run only this Skill Test case ID; may be supplied more than once",
+    )
     skill_approve = commands.add_parser(
         "skill-approve", help="approve a tested Content Skill"
     )
@@ -353,6 +359,7 @@ def main(argv=None):
                 args.snapshot,
                 args.proposal_id,
                 OpenCodeModel(title="Run Content Skill Test case"),
+                case_ids=args.case_ids,
             )
         except (OSError, TypeError, ValueError, RuntimeError) as error:
             print(f"Skill Test execution failed: {error}", file=sys.stderr)

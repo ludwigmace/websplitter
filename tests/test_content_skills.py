@@ -585,6 +585,7 @@ class ContentSkillCliTests(unittest.TestCase):
         saved = json.loads(artifact.read_text(encoding="utf-8"))
         self.assertEqual(result, 0)
         self.assertEqual(saved["execution"]["status"], "passed")
+        self.assertEqual(saved["execution"]["scope"], "full")
         self.assertEqual(
             {case["id"] for case in saved["execution"]["cases"]},
             {case["id"] for case in cases},
@@ -618,7 +619,6 @@ class ContentSkillCliTests(unittest.TestCase):
             json.loads(artifact.read_text(encoding="utf-8"))["approval"]["status"],
             "approved",
         )
-
         saved = json.loads(artifact.read_text(encoding="utf-8"))
         saved["cases"][0]["task"] = "Changed after the test report was generated."
         artifact.write_text(json.dumps(saved), encoding="utf-8")
@@ -631,6 +631,216 @@ class ContentSkillCliTests(unittest.TestCase):
         with redirect_stdout(review_output):
             self.assertEqual(main(["skill-review", str(self.snapshot), "habitat"]), 0)
         self.assertIn("tests are stale", review_output.getvalue().casefold())
+
+    def test_skill_test_runs_selected_case_once_and_marks_execution_partial(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        artifact = skill_dir / "tests.json"
+        cases = [
+            {
+                "id": category,
+                "category": category,
+                "task": f"Question for {category}.",
+                "expected_points": [
+                    {
+                        "point": f"Expectation for {category}.",
+                        "clean_page": "pages/river.md",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ],
+            }
+            for category in ("scope", "terminology", "source_grounding", "unknowns")
+        ]
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": cases,
+                    "execution": None,
+                    "approval": {"status": "unapproved"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        prompts = []
+
+        def model(prompt):
+            prompts.append(prompt)
+            if "Select no more than five" in prompt:
+                return json.dumps({"clean_pages": ["pages/river.md"]})
+            if "Act as an agent" in prompt:
+                return json.dumps(
+                    {
+                        "answer": "Protect wetland habitats.",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                )
+            return json.dumps({"passed": True, "findings": []})
+
+        with patch("websplitter.cli.OpenCodeModel", return_value=model):
+            result = main(
+                [
+                    "skill-test",
+                    str(self.snapshot),
+                    "habitat",
+                    "--case-id",
+                    "scope",
+                    "--case-id",
+                    "scope",
+                ]
+            )
+
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        execution = saved["execution"]
+        self.assertEqual(result, 0)
+        self.assertEqual([case["id"] for case in execution["cases"]], ["scope"])
+        self.assertEqual(execution["scope"], "partial")
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(saved["approval"]["status"], "unapproved")
+
+        approval_errors = io.StringIO()
+        with redirect_stderr(approval_errors):
+            approval_result = main(["skill-approve", str(self.snapshot), "habitat"])
+        self.assertEqual(approval_result, 1)
+        self.assertIn("full", approval_errors.getvalue().casefold())
+        self.assertEqual(
+            json.loads(artifact.read_text(encoding="utf-8"))["approval"]["status"],
+            "unapproved",
+        )
+
+        prompts.clear()
+        all_case_args = [
+            item
+            for case in cases
+            for item in ("--case-id", case["id"])
+        ]
+        with patch("websplitter.cli.OpenCodeModel", return_value=model):
+            result = main(
+                ["skill-test", str(self.snapshot), "habitat", *all_case_args]
+            )
+
+        execution = json.loads(artifact.read_text(encoding="utf-8"))["execution"]
+        self.assertEqual(result, 0)
+        self.assertEqual(execution["scope"], "full")
+        self.assertEqual(
+            {case["id"] for case in execution["cases"]},
+            {case["id"] for case in cases},
+        )
+        self.assertEqual(len(prompts), 12)
+
+        incomplete = json.loads(artifact.read_text(encoding="utf-8"))
+        incomplete["execution"]["cases"].pop()
+        incomplete["execution"]["passed"] -= 1
+        artifact.write_text(json.dumps(incomplete), encoding="utf-8")
+        incomplete_errors = io.StringIO()
+        with redirect_stderr(incomplete_errors):
+            approval_result = main(["skill-approve", str(self.snapshot), "habitat"])
+        self.assertEqual(approval_result, 1)
+        self.assertIn("every current case", incomplete_errors.getvalue())
+
+        prompts.clear()
+        with patch("websplitter.cli.OpenCodeModel", return_value=model):
+            result = main(
+                ["skill-test", str(self.snapshot), "habitat", *all_case_args]
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(len(prompts), 12)
+
+        with redirect_stdout(io.StringIO()):
+            approval_result = main(["skill-approve", str(self.snapshot), "habitat"])
+        self.assertEqual(approval_result, 0)
+        self.assertEqual(
+            json.loads(artifact.read_text(encoding="utf-8"))["approval"]["status"],
+            "approved",
+        )
+
+        with patch("websplitter.cli.OpenCodeModel", return_value=model):
+            result = main(
+                [
+                    "skill-test",
+                    str(self.snapshot),
+                    "habitat",
+                    "--case-id",
+                    "terminology",
+                ]
+            )
+        self.assertEqual(result, 0)
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        self.assertEqual(saved["execution"]["scope"], "partial")
+        self.assertEqual(saved["approval"]["status"], "unapproved")
+
+        legacy = json.loads(artifact.read_text(encoding="utf-8"))
+        legacy["execution"].pop("scope")
+        artifact.write_text(json.dumps(legacy), encoding="utf-8")
+        legacy_errors = io.StringIO()
+        with redirect_stderr(legacy_errors):
+            approval_result = main(["skill-approve", str(self.snapshot), "habitat"])
+        self.assertEqual(approval_result, 1)
+        self.assertIn("full-scope", legacy_errors.getvalue())
+        self.assertEqual(
+            json.loads(artifact.read_text(encoding="utf-8"))["approval"]["status"],
+            "unapproved",
+        )
+
+    def test_skill_test_rejects_unknown_case_ids_before_model_calls(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        artifact = skill_dir / "tests.json"
+        cases = [
+            {
+                "id": category,
+                "category": category,
+                "task": f"Question for {category}.",
+                "expected_points": [
+                    {
+                        "point": f"Expectation for {category}.",
+                        "clean_page": "pages/river.md",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ],
+            }
+            for category in ("scope", "terminology", "source_grounding", "unknowns")
+        ]
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": cases,
+                    "execution": None,
+                    "approval": {"status": "unapproved"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        calls = []
+        errors = io.StringIO()
+
+        with (
+            patch(
+                "websplitter.cli.OpenCodeModel",
+                return_value=lambda prompt: calls.append(prompt) or "",
+            ),
+            redirect_stderr(errors),
+        ):
+            result = main(
+                [
+                    "skill-test",
+                    str(self.snapshot),
+                    "habitat",
+                    "--case-id",
+                    "missing",
+                ]
+            )
+
+        saved = json.loads(artifact.read_text(encoding="utf-8"))
+        self.assertEqual(result, 1)
+        self.assertEqual(calls, [])
+        self.assertIsNone(saved["execution"])
+        self.assertIn("unknown Skill Test case ID", errors.getvalue())
 
     def test_skill_test_retries_invalid_selection_then_uses_five_member_page_fallback(self):
         skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"

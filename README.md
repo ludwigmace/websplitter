@@ -171,6 +171,20 @@ Run the reviewed cases after editing:
 python -m websplitter skill-test .\workspace\run-001 habitat-restoration
 ```
 
+For faster iteration, select one or more reviewed case IDs with repeatable
+`--case-id` options:
+
+```powershell
+python -m websplitter skill-test .\workspace\run-001 habitat-restoration `
+  --case-id terminology `
+  --case-id unknown-publication-date
+```
+
+Selected runs save only executed results and are marked `partial` unless every current
+case was selected. Unknown IDs are rejected before model processing, and duplicate IDs
+run only once. A partial run resets approval and cannot approve the Content Skill; run
+all current cases (or explicitly select all of them) in a full-scope run before approval.
+
 Each case asks the configured model to answer while following the Content Skill, then
 evaluates the response against the expected points and source evidence. The artifact
 records answers, pass/fail results, evaluator findings, and citations. A run resets

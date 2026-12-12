@@ -515,7 +515,11 @@ def _judge_prompt(
 
 
 def run_skill_tests(
-    snapshot_path: str | Path, proposal_id: str, model: Callable[[str], str]
+    snapshot_path: str | Path,
+    proposal_id: str,
+    model: Callable[[str], str],
+    *,
+    case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the reviewed Skill Test artifact and save behavior-oriented results."""
     snapshot = Path(snapshot_path)
@@ -533,7 +537,16 @@ def run_skill_tests(
         or not isinstance(data.get("cases"), list)
     ):
         raise ValueError("Skill Test artifact has an invalid structure")
-    cases = _validate_cases(data["cases"], sources)
+    all_cases = _validate_cases(data["cases"], sources)
+    cases = all_cases
+    if case_ids is not None:
+        known_ids = {case["id"] for case in cases}
+        unknown_ids = set(case_ids) - known_ids
+        if unknown_ids:
+            raise ValueError(f"unknown Skill Test case ID(s): {', '.join(sorted(unknown_ids))}")
+        selected_ids = set(case_ids)
+        cases = [case for case in cases if case["id"] in selected_ids]
+    scope = "full" if case_ids is None or len(cases) == len(all_cases) else "partial"
     skill = skill_path.read_text(encoding="utf-8")
     known_evidence = {
         item["id"]
@@ -619,15 +632,16 @@ def run_skill_tests(
     passed_count = sum(result["status"] == "passed" for result in results)
     execution = {
         "status": "passed" if passed_count == len(results) else "failed",
+        "scope": scope,
         "passed": passed_count,
         "failed": len(results) - passed_count,
         "cases": results,
         "run_at": datetime.now(UTC).isoformat(),
-        "case_set_sha256": _fingerprint(cases),
+        "case_set_sha256": _fingerprint(all_cases),
         "skill_sha256": hashlib.sha256(skill_path.read_bytes()).hexdigest(),
         "sources_sha256": _fingerprint(sources),
     }
-    data["cases"] = cases
+    data["cases"] = all_cases
     data["execution"] = execution
     data["approval"] = {"status": "unapproved"}
     archive_revision(snapshot, artifact, f"skills/{_skill_name(proposal_id)}-tests")
@@ -668,6 +682,11 @@ def approve_content_skill(
         or not execution["cases"]
     ):
         raise ValueError("Content Skill must have a completed Skill Test report before approval")
+    if execution.get("scope") != "full":
+        raise ValueError(
+            "Content Skill approval requires an explicit full-scope Skill Test execution; "
+            "rerun Skill Tests"
+        )
     if not skill_path.is_file():
         raise ValueError("Content Skill is missing; generate it and rerun Skill Tests")
     sources, _ = _proposal_sources(snapshot, proposal)
@@ -678,6 +697,22 @@ def approve_content_skill(
         or execution.get("sources_sha256") != _fingerprint(sources)
     ):
         raise ValueError("Content Skill or Skill Tests changed after execution; rerun Skill Tests")
+    current_case_ids = [
+        case.get("id") for case in data["cases"] if isinstance(case, dict)
+    ]
+    executed_case_ids = [
+        case.get("id") for case in execution["cases"] if isinstance(case, dict)
+    ]
+    if (
+        len(current_case_ids) != len(data["cases"])
+        or len(executed_case_ids) != len(execution["cases"])
+        or any(not isinstance(case_id, str) for case_id in current_case_ids + executed_case_ids)
+        or len(executed_case_ids) != len(current_case_ids)
+        or set(executed_case_ids) != set(current_case_ids)
+    ):
+        raise ValueError(
+            "Full-scope Skill Test report does not cover every current case; rerun Skill Tests"
+        )
     case_statuses = [
         case.get("status") if isinstance(case, dict) else None for case in execution["cases"]
     ]
