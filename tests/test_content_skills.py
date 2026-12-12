@@ -268,6 +268,225 @@ class ContentSkillCliTests(unittest.TestCase):
         self.assertIn("Protect wetland habitats.", prompts[0])
         self.assertIn("review and edit", output.getvalue().casefold())
 
+    def test_skill_tests_bound_prompts_and_represent_every_navigation_section(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        river = self.snapshot / "pages" / "river.md"
+        river.write_text(
+            "# River restoration\n\nProtect wetland habitats.\n"
+            + "\n".join(f"River detail {number}." for number in range(500)),
+            encoding="utf-8",
+        )
+        forest = self.snapshot / "pages" / "forest.md"
+        forest.write_text("# Forest habitat\n\nRestore native forest cover.\n", encoding="utf-8")
+        (forest.with_name("forest.metadata.json")).write_text(
+            json.dumps({"source_url": "https://example.test/forest"}), encoding="utf-8"
+        )
+        proposal_path = self.snapshot / "site-proposals.json"
+        proposals = json.loads(proposal_path.read_text(encoding="utf-8"))
+        proposals["proposals"][0]["pages"].append({"clean_page": "pages/forest.md"})
+        proposals["proposals"][0]["navigation"] = [
+            {"label": "River restoration", "pages": ["pages/river.md"]},
+            {"label": "Forest recovery", "pages": ["pages/forest.md"]},
+        ]
+        proposal_path.write_text(json.dumps(proposals), encoding="utf-8")
+
+        calls = []
+
+        def model(prompt):
+            calls.append(prompt)
+            clean_page = "pages/forest.md" if "pages/forest.md" in prompt else "pages/river.md"
+            evidence_id = (
+                "page:https://example.test/forest#L1"
+                if clean_page == "pages/forest.md"
+                else self.evidence_id
+            )
+            cases = [
+                {
+                    "id": f"{category}-case",
+                    "category": category,
+                    "task": f"Check {category}.",
+                    "expected_points": [
+                        {
+                            "point": f"Use the evidence for {category}.",
+                            "clean_page": clean_page,
+                            "evidence_ids": [evidence_id],
+                        }
+                    ],
+                }
+                for category in ("scope", "terminology", "source_grounding", "unknowns")
+            ]
+            return json.dumps({"cases": cases})
+
+        with patch("websplitter.cli.OpenCodeModel", return_value=model), redirect_stdout(
+            io.StringIO()
+        ):
+            result = main(["skill-tests", str(self.snapshot), "habitat"])
+
+        self.assertEqual(result, 0)
+        self.assertGreaterEqual(len(calls), 2)
+        fixed_context = "Follow the attached instructions and return only the requested JSON object."
+        self.assertTrue(all(len(prompt) + len(fixed_context) <= 20_000 for prompt in calls))
+        self.assertTrue(any("River restoration" in prompt for prompt in calls))
+        self.assertTrue(any("Forest recovery" in prompt for prompt in calls))
+        self.assertTrue(all("Habitat restoration" in prompt for prompt in calls))
+        river_prompt = next(prompt for prompt in calls if "River restoration" in prompt)
+        self.assertNotIn("River detail 250.", river_prompt)
+        self.assertLess(river_prompt.count("River detail "), 10)
+        self.assertIn("#L1", river_prompt)
+        self.assertIn("#L503", river_prompt)
+        saved = json.loads((skill_dir / "tests.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            {case["category"] for case in saved["cases"]},
+            {"scope", "terminology", "source_grounding", "unknowns"},
+        )
+
+    def test_skill_tests_retry_malformed_json_with_a_bounded_correction_prompt(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        generated = {
+            "cases": [
+                {
+                    "id": category,
+                    "category": category,
+                    "task": f"Check {category}.",
+                    "expected_points": [
+                        {
+                            "point": f"Use the evidence for {category}.",
+                            "clean_page": "pages/river.md",
+                            "evidence_ids": [self.evidence_id],
+                        }
+                    ],
+                }
+                for category in ("scope", "terminology", "source_grounding", "unknowns")
+            ]
+        }
+        calls = []
+
+        def model(prompt):
+            calls.append(prompt)
+            return "not JSON" if len(calls) == 1 else json.dumps(generated)
+
+        with patch("websplitter.cli.OpenCodeModel", return_value=model), redirect_stdout(
+            io.StringIO()
+        ):
+            result = main(["skill-tests", str(self.snapshot), "habitat"])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(len(calls), 2)
+        fixed_context = "Follow the attached instructions and return only the requested JSON object."
+        self.assertTrue(all(len(prompt) + len(fixed_context) <= 20_000 for prompt in calls))
+        self.assertIn("Correction:", calls[1])
+        self.assertIn("not JSON", calls[1])
+
+    def test_skill_tests_stop_after_two_retries_and_preserve_existing_artifact(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        artifact = skill_dir / "tests.json"
+        prior_artifact = '{"reviewed":"keep this"}\n'
+        artifact.write_text(prior_artifact, encoding="utf-8")
+        calls = []
+        errors = io.StringIO()
+
+        def model(prompt):
+            calls.append(prompt)
+            return "{malformed"
+
+        with (
+            patch("websplitter.cli.OpenCodeModel", return_value=model),
+            redirect_stderr(errors),
+        ):
+            result = main(["skill-tests", str(self.snapshot), "habitat"])
+
+        self.assertEqual(result, 1)
+        self.assertEqual(len(calls), 3)
+        fixed_context = "Follow the attached instructions and return only the requested JSON object."
+        self.assertTrue(all(len(prompt) + len(fixed_context) <= 20_000 for prompt in calls))
+        self.assertEqual(artifact.read_text(encoding="utf-8"), prior_artifact)
+        self.assertIn("after two retries", errors.getvalue())
+
+    def test_skill_tests_merge_bounded_batches_into_a_complete_case_set(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        page_paths = []
+        for number in range(80):
+            page_path = f"pages/section-{number:02d}.md"
+            page_paths.append(page_path)
+            path = self.snapshot / page_path
+            path.write_text(
+                f"# Section {number}\n\nEvidence for section {number}.\nMore content.\n",
+                encoding="utf-8",
+            )
+            path.with_name(f"{path.stem}.metadata.json").write_text(
+                json.dumps({"source_url": f"https://example.test/section/{number}"}),
+                encoding="utf-8",
+            )
+        proposal_path = self.snapshot / "site-proposals.json"
+        proposals = json.loads(proposal_path.read_text(encoding="utf-8"))
+        proposals["proposals"][0]["pages"] = [
+            {"clean_page": page_path} for page_path in page_paths
+        ]
+        proposals["proposals"][0]["navigation"] = [
+            {"label": "All habitat sections", "pages": page_paths}
+        ]
+        proposal_path.write_text(json.dumps(proposals), encoding="utf-8")
+        calls = []
+
+        def model(prompt):
+            calls.append(prompt)
+            first_page = next(page for page in page_paths if page in prompt)
+            page_number = int(first_page.removeprefix("pages/section-").removesuffix(".md"))
+            evidence_id = f"page:https://example.test/section/{page_number}#L1"
+            categories = (
+                ("scope", "terminology")
+                if len(calls) == 1
+                else ("source_grounding", "unknowns")
+            )
+            return json.dumps(
+                {
+                    "cases": [
+                        {
+                            "id": category,
+                            "category": category,
+                            "task": f"Check {category}.",
+                            "expected_points": [
+                                {
+                                    "point": f"Use the evidence for {category}.",
+                                    "clean_page": first_page,
+                                    "evidence_ids": [evidence_id],
+                                }
+                            ],
+                        }
+                        for category in categories
+                    ]
+                }
+            )
+
+        with patch("websplitter.cli.OpenCodeModel", return_value=model), redirect_stdout(
+            io.StringIO()
+        ):
+            result = main(["skill-tests", str(self.snapshot), "habitat"])
+
+        self.assertEqual(result, 0)
+        self.assertGreater(len(calls), 1)
+        fixed_context = "Follow the attached instructions and return only the requested JSON object."
+        self.assertTrue(all(len(prompt) + len(fixed_context) <= 20_000 for prompt in calls))
+        self.assertTrue(all("All habitat sections" in prompt for prompt in calls))
+        self.assertEqual(
+            {page for prompt in calls for page in page_paths if page in prompt},
+            set(page_paths),
+        )
+        cases = json.loads((skill_dir / "tests.json").read_text(encoding="utf-8"))["cases"]
+        self.assertEqual(
+            {case["category"] for case in cases},
+            {"scope", "terminology", "source_grounding", "unknowns"},
+        )
+        self.assertEqual(len(cases), 4)
+
     def test_skill_tests_rejects_expected_points_with_unavailable_evidence(self):
         skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
         skill_dir.mkdir(parents=True)
