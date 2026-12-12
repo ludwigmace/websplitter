@@ -341,6 +341,7 @@ class ContentSkillCliTests(unittest.TestCase):
             response
             for _ in cases
             for response in (
+                json.dumps({"clean_pages": ["pages/river.md"]}),
                 json.dumps(
                     {
                         "answer": "The source describes wetland habitats.",
@@ -370,7 +371,24 @@ class ContentSkillCliTests(unittest.TestCase):
             {case["id"] for case in cases},
         )
         self.assertTrue(all(case["status"] == "passed" for case in saved["execution"]["cases"]))
-        self.assertTrue(any("Edited developer question" in prompt for prompt in prompts))
+        self.assertEqual(len(prompts), 12)
+        self.assertTrue(all(len(prompt) <= 20_000 for prompt in prompts))
+        selection_prompts = prompts[::3]
+        answer_prompts = prompts[1::3]
+        judge_prompts = prompts[2::3]
+        self.assertTrue(all("Content Skill:" in prompt for prompt in selection_prompts))
+        self.assertTrue(all("Edited developer question" in prompt for prompt in selection_prompts))
+        self.assertTrue(all("pages/river.md" in prompt for prompt in selection_prompts))
+        self.assertTrue(
+            all("Edited source-backed expectation" not in prompt for prompt in selection_prompts)
+        )
+        self.assertTrue(
+            all("Edited source-backed expectation" not in prompt for prompt in answer_prompts)
+        )
+        self.assertTrue(all("Protect wetland habitats." in prompt for prompt in answer_prompts))
+        self.assertTrue(
+            all("Edited source-backed expectation" in prompt for prompt in judge_prompts)
+        )
         self.assertIn("4 passed, 0 failed", output.getvalue())
 
         approval_output = io.StringIO()
@@ -394,6 +412,255 @@ class ContentSkillCliTests(unittest.TestCase):
         with redirect_stdout(review_output):
             self.assertEqual(main(["skill-review", str(self.snapshot), "habitat"]), 0)
         self.assertIn("tests are stale", review_output.getvalue().casefold())
+
+    def test_skill_test_retries_invalid_selection_then_uses_five_member_page_fallback(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        artifact = skill_dir / "tests.json"
+        cases = [
+            {
+                "id": category,
+                "category": category,
+                "task": "Give wetland habitat restoration guidance.",
+                "expected_points": [
+                    {
+                        "point": "SECRET EXPECTED ROUTING POINT",
+                        "clean_page": "pages/river.md",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ],
+            }
+            for category in ("scope", "terminology", "source_grounding", "unknowns")
+        ]
+        proposal_path = self.snapshot / "site-proposals.json"
+        proposal_data = json.loads(proposal_path.read_text(encoding="utf-8"))
+        member_paths = ["pages/river.md"]
+        for index in range(6):
+            page = f"pages/unrelated-{index}.md"
+            member_paths.append(page)
+            (self.snapshot / page).write_text(
+                f"# Unrelated topic {index}\nDetails unrelated to wetlands.\n",
+                encoding="utf-8",
+            )
+            (self.snapshot / f"pages/unrelated-{index}.metadata.json").write_text(
+                json.dumps({"source_url": f"https://example.test/unrelated-{index}"}),
+                encoding="utf-8",
+            )
+        proposal_data["proposals"][0]["pages"] = [{"clean_page": page} for page in member_paths]
+        proposal_path.write_text(json.dumps(proposal_data), encoding="utf-8")
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": cases,
+                    "execution": None,
+                    "approval": {"status": "unapproved"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        prompts = []
+        selections = 0
+
+        def model(prompt):
+            nonlocal selections
+            prompts.append(prompt)
+            if "Select no more than five" in prompt:
+                selections += 1
+                if selections % 2:
+                    return json.dumps({"clean_pages": member_paths[:6]})
+                return json.dumps({"clean_pages": ["pages/not-a-member.md"]})
+            if "Act as an agent" in prompt:
+                return json.dumps(
+                    {
+                        "answer": "Protect wetland habitats.",
+                        "evidence_ids": [
+                            self.evidence_id,
+                            "page:https://example.test/unrelated-0#L1",
+                        ],
+                    }
+                )
+            return json.dumps({"passed": True, "findings": []})
+
+        output = io.StringIO()
+        with (
+            patch("websplitter.cli.OpenCodeModel", return_value=model),
+            redirect_stdout(output),
+        ):
+            result = main(["skill-test", str(self.snapshot), "habitat"])
+
+        execution = json.loads(artifact.read_text(encoding="utf-8"))["execution"]
+        self.assertEqual(result, 0)
+        self.assertEqual(execution["status"], "passed")
+        self.assertEqual(selections, 8)
+        self.assertTrue(all(len(prompt) <= 20_000 for prompt in prompts))
+        selection_prompts = [p for p in prompts if "Select no more than five" in p]
+        answer_prompts = [p for p in prompts if "Act as an agent" in p]
+        judge_prompts = [p for p in prompts if "Evaluate the tested Content Skill" in p]
+        self.assertEqual(len(selection_prompts), 8)
+        self.assertTrue(
+            all("SECRET EXPECTED ROUTING POINT" not in prompt for prompt in selection_prompts)
+        )
+        self.assertTrue(
+            all("SECRET EXPECTED ROUTING POINT" not in prompt for prompt in answer_prompts)
+        )
+        self.assertTrue(all("pages/river.md" in prompt for prompt in answer_prompts))
+        self.assertTrue(
+            all('"clean_page": "pages/unrelated-0.md"' in prompt for prompt in judge_prompts)
+        )
+        self.assertTrue(all("pages/unrelated-5.md" not in prompt for prompt in judge_prompts))
+        self.assertTrue(all("SECRET EXPECTED ROUTING POINT" in prompt for prompt in judge_prompts))
+
+    def test_oversized_answer_evidence_fails_only_its_case_without_sending_prompt(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        (self.snapshot / "pages" / "river.md").write_text(
+            "# River restoration\n\nProtect wetland habitats.\n"
+            + "enormous "
+            + ("source detail " * 2_000),
+            encoding="utf-8",
+        )
+        artifact = skill_dir / "tests.json"
+        cases = [
+            {
+                "id": category,
+                "category": category,
+                "task": "Describe enormous source detail."
+                if index == 0
+                else "River restoration overview.",
+                "expected_points": [
+                    {
+                        "point": f"Expectation for {category}.",
+                        "clean_page": "pages/river.md",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ],
+            }
+            for index, category in enumerate(
+                ("scope", "terminology", "source_grounding", "unknowns")
+            )
+        ]
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": cases,
+                    "execution": None,
+                    "approval": {"status": "unapproved"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        prompts = []
+
+        def model(prompt):
+            prompts.append(prompt)
+            if "Select no more than five" in prompt:
+                return json.dumps({"clean_pages": ["pages/river.md"]})
+            if "Act as an agent" in prompt:
+                return json.dumps(
+                    {
+                        "answer": "The source describes wetland habitats.",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                )
+            return json.dumps({"passed": True, "findings": []})
+
+        with patch("websplitter.cli.OpenCodeModel", return_value=model):
+            result = main(["skill-test", str(self.snapshot), "habitat"])
+
+        execution = json.loads(artifact.read_text(encoding="utf-8"))["execution"]
+        statuses = {case["id"]: case["status"] for case in execution["cases"]}
+        self.assertEqual(result, 0)
+        self.assertEqual(statuses["scope"], "failed")
+        self.assertEqual(
+            [statuses[case] for case in ("terminology", "source_grounding", "unknowns")],
+            ["passed", "passed", "passed"],
+        )
+        self.assertIn(
+            "required answer evidence exceeds the 20,000-character prompt limit",
+            execution["cases"][0]["findings"][0],
+        )
+        self.assertEqual(len(prompts), 10)
+        self.assertTrue(all(len(prompt) <= 20_000 for prompt in prompts))
+        self.assertEqual(len([p for p in prompts if "Act as an agent" in p]), 3)
+
+    def test_oversized_judge_context_fails_only_its_case_without_sending_prompt(self):
+        skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(SKILL_BODY, encoding="utf-8")
+        artifact = skill_dir / "tests.json"
+        cases = [
+            {
+                "id": category,
+                "category": category,
+                "task": f"Question about river restoration for {category}.",
+                "expected_points": [
+                    {
+                        "point": (
+                            "Expected point. " + ("oversized expectation " * 1_500)
+                            if index == 0
+                            else f"Expected point for {category}."
+                        ),
+                        "clean_page": "pages/river.md",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                ],
+            }
+            for index, category in enumerate(
+                ("scope", "terminology", "source_grounding", "unknowns")
+            )
+        ]
+        artifact.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "proposal_id": "habitat",
+                    "cases": cases,
+                    "execution": None,
+                    "approval": {"status": "unapproved"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        prompts = []
+
+        def model(prompt):
+            prompts.append(prompt)
+            if "Select no more than five" in prompt:
+                return json.dumps({"clean_pages": ["pages/river.md"]})
+            if "Act as an agent" in prompt:
+                return json.dumps(
+                    {
+                        "answer": "The source describes wetland habitats.",
+                        "evidence_ids": [self.evidence_id],
+                    }
+                )
+            return json.dumps({"passed": True, "findings": []})
+
+        with patch("websplitter.cli.OpenCodeModel", return_value=model):
+            result = main(["skill-test", str(self.snapshot), "habitat"])
+
+        execution = json.loads(artifact.read_text(encoding="utf-8"))["execution"]
+        statuses = {case["id"]: case["status"] for case in execution["cases"]}
+        self.assertEqual(result, 0)
+        self.assertEqual(statuses["scope"], "failed")
+        self.assertEqual(
+            [statuses[case] for case in ("terminology", "source_grounding", "unknowns")],
+            ["passed", "passed", "passed"],
+        )
+        self.assertTrue(
+            any(
+                "relevant judge evidence exceeds the 20,000-character prompt limit" in finding
+                for finding in execution["cases"][0]["findings"]
+            )
+        )
+        self.assertEqual(len([p for p in prompts if "Evaluate the tested Content Skill" in p]), 3)
+        self.assertTrue(all(len(prompt) <= 20_000 for prompt in prompts))
 
     def test_failed_skill_requires_explicit_failure_acceptance_and_limitations(self):
         skill_dir = self.snapshot / ".opencode" / "skills" / "habitat"
@@ -431,6 +698,7 @@ class ContentSkillCliTests(unittest.TestCase):
             response
             for index in range(len(cases))
             for response in (
+                json.dumps({"clean_pages": ["pages/river.md"]}),
                 json.dumps(
                     {
                         "answer": "The provided source does not establish a date.",

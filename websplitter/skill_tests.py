@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -7,10 +8,165 @@ from typing import Any
 
 from .content_skills import _proposal_sources, _skill_name
 from .json_response import parse_json_object
-from .proposals import require_approved_site_proposal
+from .proposals import MAX_PROMPT_CHARACTERS, require_approved_site_proposal
 from .provenance import archive_revision, artifact_is_current
 
 _CATEGORIES = {"scope", "terminology", "source_grounding", "unknowns"}
+_MAX_SELECTED_PAGES = 5
+
+
+def _words(text: str) -> set[str]:
+    return {word.casefold() for word in re.findall(r"\w+", text) if len(word) > 1}
+
+
+def _source_index(sources: list[dict[str, Any]]) -> list[dict[str, str]]:
+    index = []
+    for source in sources:
+        page = source["clean_page"]
+        title = next(
+            (
+                item["text"].lstrip("#").strip()
+                for item in source["evidence"]
+                if item.get("source") == "Clean Page"
+                and isinstance(item.get("text"), str)
+                and item["text"].startswith("#")
+            ),
+            Path(page).stem.replace("-", " ").replace("_", " "),
+        )
+        summary = source.get("page_summary", {})
+        summary_text = summary.get("text", "") if isinstance(summary, dict) else ""
+        index.append(
+            {
+                "clean_page": page,
+                "title": title[:160],
+                "summary": summary_text[:400] if isinstance(summary_text, str) else "",
+            }
+        )
+    return index
+
+
+def _selection_prompt(
+    skill: str,
+    task: str,
+    source_index: list[dict[str, str]],
+    previous_result: str | None = None,
+) -> str:
+    correction = (
+        f"\n\nThe previous selection was invalid: {previous_result[:500]}. "
+        "Return only valid member Clean Page paths."
+        if previous_result is not None
+        else ""
+    )
+    return (
+        "Select no more than five member Clean Pages that are most relevant to the task. "
+        "Use the Content Skill and compact source index only; do not use or request expected "
+        "points. Return JSON only with shape "
+        '{"clean_pages":["pages/page.md"]}.\n\n'
+        f"Content Skill:\n{skill}\n\n"
+        f"Compact source index:\n{json.dumps(source_index, ensure_ascii=False)}\n\n"
+        f"Developer task:\n{task}{correction}"
+    )
+
+
+def _fallback_selection(task: str, source_index: list[dict[str, str]]) -> list[str]:
+    task_words = _words(task)
+    ranked = sorted(
+        enumerate(source_index),
+        key=lambda item: (
+            -len(task_words & _words(f"{item[1]['title']} {item[1]['summary']}")),
+            item[0],
+        ),
+    )
+    return [item["clean_page"] for _, item in ranked[:_MAX_SELECTED_PAGES]]
+
+
+def _select_sources(
+    skill: str,
+    task: str,
+    sources: list[dict[str, Any]],
+    model: Callable[[str], str],
+) -> list[dict[str, Any]]:
+    source_index = _source_index(sources)
+    member_paths = {source["clean_page"] for source in sources}
+    previous_result: str | None = None
+    for _ in range(2):
+        prompt = _selection_prompt(skill, task, source_index, previous_result)
+        if len(prompt) > MAX_PROMPT_CHARACTERS:
+            raise ValueError("source-selection prompt exceeds the 20,000-character limit")
+        try:
+            raw_response = model(prompt)
+            response = _model_object(raw_response, "source selection")
+            selected = response.get("clean_pages")
+            if (
+                isinstance(selected, list)
+                and 0 < len(selected) <= _MAX_SELECTED_PAGES
+                and all(isinstance(path, str) and path in member_paths for path in selected)
+                and len(selected) == len(set(selected))
+            ):
+                return [source for source in sources if source["clean_page"] in selected]
+            previous_result = json.dumps(selected, ensure_ascii=False)
+        except (TypeError, ValueError, RuntimeError, OSError, TimeoutError) as error:
+            previous_result = str(error)
+    fallback_paths = set(_fallback_selection(task, source_index))
+    return [source for source in sources if source["clean_page"] in fallback_paths]
+
+
+def _answer_evidence(task: str, selected_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    task_words = _words(task)
+    selected = []
+    for source in selected_sources:
+        evidence = [
+            item
+            for item in source["evidence"]
+            if item.get("source") == "Clean Page" and isinstance(item.get("text"), str)
+        ]
+        relevant = [item for item in evidence if task_words & _words(item["text"])]
+        selected.append(
+            {
+                "clean_page": source["clean_page"],
+                "evidence": relevant or evidence,
+            }
+        )
+    return selected
+
+
+def _judge_evidence(
+    case: dict[str, Any],
+    answer: dict[str, Any],
+    sources: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    relevant_ids = {
+        evidence_id
+        for expected in case["expected_points"]
+        for evidence_id in expected["evidence_ids"]
+    }
+    citations = answer.get("evidence_ids")
+    if isinstance(citations, list):
+        relevant_ids.update(item for item in citations if isinstance(item, str))
+    evidence_by_page = {
+        source["clean_page"]: [
+            item
+            for item in source["evidence"]
+            if item.get("source") == "Clean Page" and item.get("id") in relevant_ids
+        ]
+        for source in sources
+    }
+    referenced_pages = {expected["clean_page"] for expected in case["expected_points"]}
+    if isinstance(citations, list):
+        referenced_pages.update(
+            source["clean_page"]
+            for source in sources
+            if any(
+                item.get("id") in citations
+                for item in source["evidence"]
+                if item.get("source") == "Clean Page"
+            )
+        )
+    return [
+        {"clean_page": page, "evidence": evidence_by_page[page]}
+        for page in sorted(referenced_pages)
+        if page in evidence_by_page
+    ]
 
 
 def _fingerprint(value: Any) -> str:
@@ -154,24 +310,22 @@ def _model_object(response: str, description: str) -> dict[str, Any]:
         raise TypeError(f"model returned an invalid {description}") from error
 
 
-def _answer_prompt(
-    skill: str, case: dict[str, Any], sources: list[dict[str, Any]]
-) -> str:
+def _answer_prompt(skill: str, task: str, evidence: list[dict[str, Any]]) -> str:
     return (
         "Act as an agent following this Content Skill. Answer the developer's task using only "
         "the provided source evidence. Do not invent facts; explicitly identify unknowns. Keep "
         "within the skill's scope and use its terminology. Return JSON only with shape "
         '{"answer":"your answer","evidence_ids":["page:..."]}.\n\n'
         f"Content Skill:\n{skill}\n\n"
-        f"Source evidence:\n{json.dumps(sources, ensure_ascii=False)}\n\n"
-        f"Developer task:\n{case['task']}"
+        f"Bounded Clean Page evidence:\n{json.dumps(evidence, ensure_ascii=False)}\n\n"
+        f"Developer task:\n{task}"
     )
 
 
 def _judge_prompt(
     case: dict[str, Any],
     answer: dict[str, Any],
-    sources: list[dict[str, Any]],
+    evidence: list[dict[str, Any]],
 ) -> str:
     return (
         "Evaluate the tested Content Skill response against this Skill Test. Check whether it "
@@ -182,7 +336,7 @@ def _judge_prompt(
         'only with shape {"passed":true,"findings":["specific reason if failed"]}.\n\n'
         f"Skill Test:\n{json.dumps(case, ensure_ascii=False)}\n\n"
         f"Candidate response:\n{json.dumps(answer, ensure_ascii=False)}\n\n"
-        f"Available source evidence:\n{json.dumps(sources, ensure_ascii=False)}"
+        f"Relevant Clean Page evidence:\n{json.dumps(evidence, ensure_ascii=False)}"
     )
 
 
@@ -217,10 +371,24 @@ def run_skill_tests(
     for case in cases:
         findings: list[str] = []
         try:
-            answer = _model_object(model(_answer_prompt(skill, case, sources)), "skill response")
-        except (TypeError, ValueError, RuntimeError) as error:
+            selected_sources = _select_sources(skill, case["task"], sources, model)
+        except (TypeError, ValueError, RuntimeError, OSError, TimeoutError) as error:
+            selected_sources = []
+            findings.append(f"Clean Page selection failed: {error}")
+        answer_evidence = _answer_evidence(case["task"], selected_sources)
+        if selected_sources:
+            answer_prompt = _answer_prompt(skill, case["task"], answer_evidence)
+            try:
+                if len(answer_prompt) > MAX_PROMPT_CHARACTERS:
+                    raise ValueError(
+                        "required answer evidence exceeds the 20,000-character prompt limit"
+                    )
+                answer = _model_object(model(answer_prompt), "skill response")
+            except (TypeError, ValueError, RuntimeError, OSError, TimeoutError) as error:
+                answer = {}
+                findings.append(f"Content Skill response could not be evaluated: {error}")
+        else:
             answer = {}
-            findings.append(f"Content Skill response could not be evaluated: {error}")
         response_text = answer.get("answer")
         citations = answer.get("evidence_ids")
         if (
@@ -242,10 +410,14 @@ def run_skill_tests(
             findings.append("response does not cite evidence supporting the expected points")
         if isinstance(response_text, str) and response_text.strip():
             try:
-                judgment = _model_object(
-                    model(_judge_prompt(case, answer, sources)), "test judgment"
-                )
-            except (TypeError, ValueError, RuntimeError) as error:
+                judge_evidence = _judge_evidence(case, answer, sources)
+                judge_prompt = _judge_prompt(case, answer, judge_evidence)
+                if len(judge_prompt) > MAX_PROMPT_CHARACTERS:
+                    raise ValueError(
+                        "relevant judge evidence exceeds the 20,000-character prompt limit"
+                    )
+                judgment = _model_object(model(judge_prompt), "test judgment")
+            except (TypeError, ValueError, RuntimeError, OSError, TimeoutError) as error:
                 findings.append(f"Skill Test evaluator failed: {error}")
             else:
                 passed = judgment.get("passed")
